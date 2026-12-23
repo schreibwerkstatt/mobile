@@ -125,7 +125,10 @@ data class PendingWriteEntity(
         const val STATUS_PENDING = "pending"
         const val STATUS_CONFLICT = "conflict"   // 409
         const val STATUS_LOCKED = "locked"       // 423
-        const val STATUS_FAILED = "failed"
+        const val STATUS_FAILED = "failed"       // übrige 4xx
+
+        /** Sendet jeder Flush erneut; `conflict` und `failed` brauchen den Nutzer. */
+        val AUTO_RETRY = listOf(STATUS_PENDING, STATUS_LOCKED)
     }
 }
 
@@ -169,6 +172,8 @@ data class ResearchOutboxEntity(
     /** `error_code` bzw. bei [STATUS_DUPLICATE] der Titel des bestehenden Fundstücks. */
     val note: String? = null,
     val createdAt: Long,
+    /** Geht bei jedem Anlege-Versuch als `Idempotency-Key` mit: eine verlorene Antwort legt nie doppelt an. */
+    val idempotencyKey: String = UUID.randomUUID().toString(),
 ) {
     companion object {
         const val STATUS_PENDING = "pending"

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.SyncProblem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -33,7 +34,7 @@ import kotlinx.coroutines.delay
  * und nichts in der Queue hängt.
  *
  * Speist sich aus [ch.schreibwerkstatt.mobile.data.repo.SyncCoordinator]
- * (`online` / `pendingCount`).
+ * (`online` / `pendingCount` / `rejected`).
  *
  * Online erscheint der Pending-Hinweis erst, wenn die Queue länger als
  * [PENDING_SHOW_DELAY_MS] nicht leer wird: Jeder Autosave liegt kurz als
@@ -46,6 +47,8 @@ import kotlinx.coroutines.delay
 fun SyncStatusBar(
     online: Boolean,
     pendingCount: Int,
+    /** Vom Server abgelehnte Änderungen — bleibt stehen, bis der Nutzer entscheidet. */
+    rejectedCount: Int,
     modifier: Modifier = Modifier,
 ) {
     val hasPending = pendingCount > 0
@@ -61,15 +64,17 @@ fun SyncStatusBar(
             }
         }
     }
-    val visible = !online || (hasPending && pendingPersists)
+    val showPending = hasPending && pendingPersists
+    val visible = !online || showPending || rejectedCount > 0
     AnimatedVisibility(visible = visible) {
         val offline = !online
-        val container = if (offline) {
+        val alert = offline || rejectedCount > 0
+        val container = if (alert) {
             MaterialTheme.colorScheme.errorContainer
         } else {
             MaterialTheme.colorScheme.secondaryContainer
         }
-        val content = if (offline) {
+        val content = if (alert) {
             MaterialTheme.colorScheme.onErrorContainer
         } else {
             MaterialTheme.colorScheme.onSecondaryContainer
@@ -79,6 +84,8 @@ fun SyncStatusBar(
                 pluralStringResource(R.plurals.sync_pending_offline, pendingCount, pendingCount)
             offline ->
                 stringResource(R.string.sync_offline)
+            rejectedCount > 0 ->
+                pluralStringResource(R.plurals.sync_rejected, rejectedCount, rejectedCount)
             else ->
                 pluralStringResource(R.plurals.sync_pending_online, pendingCount, pendingCount)
         }
@@ -100,7 +107,11 @@ fun SyncStatusBar(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Icon(
-                    imageVector = if (offline) Icons.Filled.CloudOff else Icons.Filled.Sync,
+                    imageVector = when {
+                        offline -> Icons.Filled.CloudOff
+                        rejectedCount > 0 -> Icons.Filled.SyncProblem
+                        else -> Icons.Filled.Sync
+                    },
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
                 )

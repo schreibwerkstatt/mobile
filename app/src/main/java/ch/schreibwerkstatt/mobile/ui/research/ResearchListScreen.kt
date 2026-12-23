@@ -92,6 +92,7 @@ fun ResearchListScreen(
     val context = LocalContext.current
     val vm: ResearchListViewModel = viewModel(factory = ResearchListViewModel.factory(context.locator, bookId))
     val items by vm.items.collectAsStateWithLifecycle()
+    val truncated by vm.truncated.collectAsStateWithLifecycle()
     val loading by vm.loading.collectAsStateWithLifecycle()
     val loaded by vm.loaded.collectAsStateWithLifecycle()
     val error by vm.error.collectAsStateWithLifecycle()
@@ -206,8 +207,8 @@ fun ResearchListScreen(
                         ResearchRow(item, onClick = { detailId = item.id })
                         HorizontalDivider()
                     }
-                    // Der Server liefert höchstens LIST_LIMIT — ältere fehlen dann hier.
-                    if (items.size >= ResearchApi.LIST_LIMIT) {
+                    // Server vor api 8 kann nicht blättern — ältere Items fehlen dann hier.
+                    if (truncated) {
                         item(key = "limit") {
                             Text(
                                 stringResource(R.string.research_list_limited, ResearchApi.LIST_LIMIT),
@@ -400,6 +401,8 @@ private fun AttachmentRow(icon: androidx.compose.ui.graphics.vector.ImageVector,
     }
 }
 
+private const val ROW_BODY_CHARS = 400
+
 @Composable
 private fun ResearchRow(item: ResearchItemDto, onClick: () -> Unit) {
     val firstUrl = item.urls.firstOrNull()?.url
@@ -452,7 +455,8 @@ private fun ResearchRow(item: ResearchItemDto, onClick: () -> Unit) {
         }
         item.displayBody?.let {
             Text(
-                it,
+                // Volle Form: `body` kann sehr lang sein, sichtbar sind drei Zeilen.
+                it.take(ROW_BODY_CHARS),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 3,

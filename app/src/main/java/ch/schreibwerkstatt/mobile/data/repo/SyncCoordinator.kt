@@ -1,16 +1,17 @@
 package ch.schreibwerkstatt.mobile.data.repo
 
 import android.content.Context
+import ch.schreibwerkstatt.mobile.data.db.RejectedWrite
 import ch.schreibwerkstatt.mobile.data.net.ConnectivityObserver
 import ch.schreibwerkstatt.mobile.data.prefs.SettingsStore
 import ch.schreibwerkstatt.mobile.data.prefs.TokenStore
+import ch.schreibwerkstatt.mobile.data.resultOf
 import ch.schreibwerkstatt.mobile.sync.PeriodicSyncWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -25,7 +26,7 @@ import kotlinx.coroutines.launch
  *     (WorkManager, stündlich) je nach Nutzer-Einstellung `backgroundSync`.
  *  3. **Manueller Voll-Sync:** [syncAllNow] stösst Push + Pull über alle Bücher an
  *     (z.B. Button „Jetzt synchronisieren").
- *  4. **Status für die UI:** [online], [pendingCount] und [syncing] als heisse
+ *  4. **Status für die UI:** [online], [pendingCount], [rejected] und [syncing] als heisse
  *     StateFlows für Banner/Buttons.
  *
  * Der eigentliche Flush/Pull (inkl. 409/423-Übersetzung) steckt unverändert im
@@ -45,9 +46,11 @@ class SyncCoordinator(
         connectivity.online.stateIn(scope, SharingStarted.Eagerly, true)
 
     val pendingCount: StateFlow<Int> =
-        repository.observePending()
-            .map { it.size }
-            .stateIn(scope, SharingStarted.Eagerly, 0)
+        repository.observePendingCount().stateIn(scope, SharingStarted.Eagerly, 0)
+
+    /** Vom Server dauerhaft abgelehnte Änderungen (Entscheid in den Einstellungen). */
+    val rejected: StateFlow<List<RejectedWrite>> =
+        repository.observeRejected().stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     private val _syncing = MutableStateFlow(false)
 
@@ -75,11 +78,12 @@ class SyncCoordinator(
     fun flushNow() {
         if (tokenStore.token() == null) return
         scope.launch { repository.flushPending() }
-        scope.launch { runCatching { flushCaptures() } }
+        scope.launch { resultOf { flushCaptures() } }
     }
 
     /**
-     * Manueller Voll-Sync über alle Bücher (Push + Pull). Setzt [syncing] für die
+     * Manueller Voll-Sync über alle Bücher (Push + Pull); versucht auch abgelehnte
+     * Änderungen erneut. Setzt [syncing] für die
      * UI. No-op, wenn kein Token vorliegt oder bereits ein Voll-Sync läuft.
      */
     fun syncAllNow() {
@@ -88,7 +92,7 @@ class SyncCoordinator(
         _syncing.value = true
         scope.launch {
             try {
-                repository.syncAllBooks()
+                repository.syncAllBooks(retryRejected = true)
             } finally {
                 _syncing.value = false
             }

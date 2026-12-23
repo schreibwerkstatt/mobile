@@ -240,7 +240,8 @@ data class ResearchUrlDto(
  * (nicht als JSON-Boolean) → bewusst `Int`. Bild-/Dokument-Blobs werden hier nur
  * als `has_image`/`has_doc`-Flags reflektiert.
  *
- * **Zwei Antwortformen:** `GET research` liefert einem Device-Token die reduzierte
+ * **Zwei Antwortformen:** `GET research?view=board` liefert die volle Form. Ohne `view`
+ * (Token ohne `content:write`, Server vor api 8) bekommt ein Device-Token die reduzierte
  * Client-Form (`ResearchClientItem`: `id, kind, title, source, created_at, updated_at,
  * body_snippet, urls`) — `body`, `pinned`, `tags`, `has_*` fehlen dort und stehen auf
  * ihren Defaults. Anzeigen darum über [displayBody], das auf [body_snippet] zurückfällt.
@@ -293,8 +294,7 @@ data class CreateResearchRequest(
     val tags: List<String> = emptyList(),
     /**
      * Übersteuert `409 DUPLICATE_URL` (zwei Zitate aus derselben Seite sind zwei
-     * Fundstücke). Nur nach Rückfrage gesetzt; null geht nicht raus. Steht in
-     * docs/clients.md, fehlt aber im `ResearchCreateRequest`-Schema der openapi.json.
+     * Fundstücke). Nur nach Rückfrage gesetzt; null geht nicht raus.
      */
     val allow_duplicate: Boolean? = null,
 )

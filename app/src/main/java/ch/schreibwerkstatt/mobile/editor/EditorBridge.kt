@@ -6,8 +6,10 @@ import ch.schreibwerkstatt.mobile.BuildConfig
 import ch.schreibwerkstatt.mobile.data.db.PageEntity
 import ch.schreibwerkstatt.mobile.data.repo.ContentRepository
 import ch.schreibwerkstatt.mobile.data.repo.SaveResult
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
@@ -15,6 +17,7 @@ import kotlinx.serialization.json.Json
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * JS↔native Brücke für den eingebetteten Focus-Editor. Wird unter dem Namen
@@ -27,10 +30,11 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * Speichern läuft bewusst im [saveScope] (App-Scope), nicht im an die WebView/das
  * ViewModel gebundenen [scope]: Sobald der Editor einen Save an die Bridge übergibt,
- * muss Persist + best-effort Flush auch dann durchlaufen, wenn die WebView gerade
- * abgeräumt und das EditorViewModel gecancelt wird (Schliessen/Navigieren). Der
- * Close-Pfad triggert den letzten Save und wartet via [onSaveStarted] nur auf diese
- * Übergabe — nicht auf den (ggf. langsamen) Netzwerk-Flush.
+ * muss er auch dann durchlaufen, wenn die WebView gerade abgeräumt und das
+ * EditorViewModel gecancelt wird (Schliessen/Navigieren). Quittiert wird er, sobald er
+ * lokal in Cache und Queue liegt; der Netz-Flush läuft danach weiter. Der Editor hält
+ * weitere Saves zurück, bis der laufende quittiert ist — hinge die Quittung am Netz,
+ * bliebe das inzwischen Getippte nur in der WebView.
  */
 class EditorBridge(
     private val repo: ContentRepository,
@@ -38,16 +42,13 @@ class EditorBridge(
     private val saveScope: CoroutineScope,
     private val pageId: Long,
     private val bookId: Long,
-    /** Führt JS auf dem UI-Thread aus (WebView.evaluateJavascript). */
+    /**
+     * Führt JS auf dem UI-Thread in GENAU der WebView dieser Bridge aus — auch noch,
+     * nachdem sie die Komposition verlassen hat ([saveBeforeClose]).
+     */
     private val evalJs: (String) -> Unit,
     /** Native UI-Events (Snackbar etc.). */
     private val onEvent: (EditorEvent) -> Unit,
-    /**
-     * Wird synchron aufgerufen, sobald ein Save an die Bridge übergeben wurde
-     * (vor Persist/Flush). Gibt den Close-Barrier frei, der vor dem WebView-`destroy()`
-     * auf die Übergabe wartet.
-     */
-    private val onSaveStarted: () -> Unit,
     /**
      * Aktivitäts-Signal aus dem contenteditable (`input`, in host.html debounced).
      * Setzt die Idle-Uhr des Schreibzeit-Trackers zurück. Läuft auf einem Binder-Thread.
@@ -74,6 +75,12 @@ class EditorBridge(
 
     private companion object {
         const val TAG = "EditorBridge"
+
+        /**
+         * Obergrenze für [saveBeforeClose]. Nur Notausgang (JS hängt, Renderer tot): der
+         * lokale Save braucht Millisekunden, aufs Netz wird nicht gewartet.
+         */
+        const val CLOSE_SAVE_TIMEOUT_MS = 5_000L
     }
 
     @Serializable
@@ -110,9 +117,6 @@ class EditorBridge(
 
     @JavascriptInterface
     fun savePage(reqId: String, payloadJson: String) {
-        // Übergabe ans Native erfolgt: Close-Barrier freigeben, BEVOR der
-        // (potenziell langsame, weil netzgebundene) Persist/Flush startet.
-        onSaveStarted()
         savesInFlight.incrementAndGet()
         // App-Scope: überlebt das Abräumen von WebView/EditorViewModel beim
         // Schliessen/Navigieren, damit ein angestossener Save nie verloren geht.
@@ -127,36 +131,68 @@ class EditorBridge(
             evalJs("window.__sw.reject('${reqId.esc()}', 'bad payload');")
             return
         }
-        when (val res = repo.savePage(pageId, bookId, payload.html)) {
-            is SaveResult.Saved -> {
+        val localId = try {
+            repo.queueSave(pageId, bookId, payload.html)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Nicht einmal lokal gesichert (z.B. Speicher voll): Der Editor bleibt dirty
+            // und versucht es erneut.
+            evalJs("window.__sw.reject('${reqId.esc()}', ${jsString(e.message ?: "save failed")});")
+            onEvent(EditorEvent.Error(e.message ?: e.javaClass.simpleName))
+            return
+        }
+        evalJs("window.__sw.resolve('${reqId.esc()}', null);")
+        report(repo.pushSave(localId))
+    }
+
+    /** Ausgang des Netz-Flushs an UI und Editor melden. */
+    private fun report(res: SaveResult) {
+        when (res) {
+            is SaveResult.Saved -> if (res.merged) {
+                // Server hat fremde Änderungen eingearbeitet: wie einen frischen
+                // Server-Stand still einspielen. host.html tut das nur, wenn seit
+                // dem Absenden nicht weitergetippt wurde (sonst mergt der nächste
+                // Save erneut auf dem Server).
                 val out = json.encodeToString(
                     BridgePage.serializer(),
                     BridgePage(res.page.id, res.page.name, res.page.html)
                 )
-                evalJs("window.__sw.resolve('${reqId.esc()}', ${jsString(out)});")
-                if (res.merged) {
-                    // Server hat fremde Änderungen eingearbeitet: wie einen frischen
-                    // Server-Stand still einspielen. host.html tut das nur, wenn seit
-                    // dem Absenden nicht weitergetippt wurde (sonst mergt der nächste
-                    // Save erneut auf dem Server).
-                    evalJs("window.__sw && window.__sw.applyServerPage(${jsString(out)});")
-                    onEvent(EditorEvent.Merged)
-                }
+                evalJs("window.__sw && window.__sw.applyServerPage(${jsString(out)});")
+                onEvent(EditorEvent.Merged)
             }
-            is SaveResult.Queued -> {
-                // Lokal gespeichert (offline) — Editor darf weitermachen.
-                evalJs("window.__sw.resolve('${reqId.esc()}', null);")
-                onEvent(EditorEvent.SavedOffline)
-            }
-            is SaveResult.Conflict -> {
-                evalJs("window.__sw.resolve('${reqId.esc()}', null);")
-                onEvent(EditorEvent.Conflict(res.serverEditorName, res.serverUpdatedAt))
-            }
-            is SaveResult.Locked -> {
-                evalJs("window.__sw.resolve('${reqId.esc()}', null);")
-                onEvent(EditorEvent.Locked(res.lockedByEmail))
-            }
+            SaveResult.Queued -> onEvent(EditorEvent.SavedOffline)
+            SaveResult.Superseded -> Unit // der neuere Save meldet sich selbst
+            is SaveResult.Conflict -> onEvent(EditorEvent.Conflict(res.serverEditorName, res.serverUpdatedAt))
+            is SaveResult.Locked -> onEvent(EditorEvent.Locked(res.lockedByEmail))
+            is SaveResult.Rejected -> onEvent(EditorEvent.Rejected(res.code))
         }
+    }
+
+    /** Wartende [saveBeforeClose]-Aufrufe, je Token. */
+    private val closing = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+
+    /**
+     * Letzter Save, bevor die WebView abgeräumt wird. Kehrt zurück, wenn der Editor alles
+     * Getippte lokal gesichert hat — inklusive des Folge-Saves, falls gerade noch einer
+     * lief — oder nichts zu sichern war. Erst danach darf `destroy()` folgen.
+     */
+    suspend fun saveBeforeClose() {
+        val token = UUID.randomUUID().toString()
+        val settled = CompletableDeferred<Unit>()
+        closing[token] = settled
+        try {
+            evalJs("window.__sw ? window.__sw.saveAndSettle('$token') : window.SWHost.saveSettled('$token');")
+            withTimeoutOrNull(CLOSE_SAVE_TIMEOUT_MS) { settled.await() }
+        } finally {
+            closing.remove(token)
+        }
+    }
+
+    /** Antwort aus host.html auf [saveBeforeClose]. */
+    @JavascriptInterface
+    fun saveSettled(token: String) {
+        closing[token]?.complete(Unit)
     }
 
     /**
@@ -291,5 +327,7 @@ sealed interface EditorEvent {
     data object Pulled : EditorEvent
     data class Conflict(val serverEditorName: String?, val serverUpdatedAt: String?) : EditorEvent
     data class Locked(val lockedByEmail: String?) : EditorEvent
+    /** Vom Server dauerhaft abgelehnt; der Text liegt nur auf diesem Gerät. */
+    data class Rejected(val code: String) : EditorEvent
     data class Error(val message: String) : EditorEvent
 }

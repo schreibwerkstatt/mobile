@@ -171,6 +171,11 @@
     <string name="history_source_chat">Chat</string>
     <string name="history_source_lektorat">Lektorat</string>
     <string name="history_source_import">Import</string>
+    <string name="history_source_book">Bucheditor</string>
+    <string name="history_source_review">Review</string>
+    <string name="history_source_split">Geteilt</string>
+    <string name="history_source_merge">Zusammengeführt</string>
+    <string name="history_source_offline">Offline</string>
     <string name="history_source_conflict">Konflikt</string>
     <string name="history_source_restore">Wiederhergestellt</string>
     <string name="history_source_sync">Synchronisierung</string>
@@ -320,4 +325,26 @@
     <string name="error_bad_response">Unerwartete Antwort vom Server.</string>
     <string name="error_server">Serverfehler (HTTP %1$d).</string>
     <string name="error_unknown">Unerwarteter Fehler (%1$s).</string>
+    <string name="error_rejected">Vom Server abgewiesen (%1$s).</string>
+    <!-- Diktat -->
+    <string name="stt_error_disabled">Diktat ist auf dem Server deaktiviert.</string>
+    <string name="stt_error_too_large">Audiosegment zu gross (max. 5 MB).</string>
+    <string name="stt_error_unsupported">Audioformat nicht unterstützt.</string>
+    <string name="stt_error_timeout">Die Transkription hat zu lange gedauert.</string>
+    <string name="stt_error_upstream">Der Sprachdienst ist nicht erreichbar.</string>
+    <string name="stt_error_no_access">Kein Zugriff auf dieses Buch.</string>
+    <!-- Vom Server dauerhaft abgelehnte Änderungen -->
+    <string name="editor_msg_rejected">Am Server nicht gespeichert: %1$s Dein Text bleibt auf diesem Gerät.</string>
+    <plurals name="sync_rejected">
+        <item quantity="one">%d Änderung vom Server abgelehnt – siehe Einstellungen</item>
+        <item quantity="other">%d Änderungen vom Server abgelehnt – siehe Einstellungen</item>
+    </plurals>
+    <plurals name="settings_rejected">
+        <item quantity="one">%d Änderung vom Server abgelehnt</item>
+        <item quantity="other">%d Änderungen vom Server abgelehnt</item>
+    </plurals>
+    <string name="settings_rejected_retry">Erneut senden</string>
+    <string name="settings_rejected_discard">Verwerfen</string>
+    <string name="settings_rejected_discard_title">Änderung verwerfen?</string>
+    <string name="settings_rejected_discard_text">Der Abschnitt zeigt danach wieder den letzten Stand vom Server. Deine abgelehnte Änderung geht dabei verloren.</string>
 </resources>

@@ -380,6 +380,13 @@
         },
         setGranularity(g) { try { window.__swHandle?.setGranularity(g); } catch (e) {} },
         async save() { try { await window.__swHandle?.save(); } catch (e) {} },
+        // Schliess-Save (EditorBridge.saveBeforeClose): erst melden, wenn der Editor
+        // fertig gesichert hat. `handle.save()` wartet auch einen gerade laufenden
+        // Save samt Folge-Save ab; ohne gemounteten Editor gibt es nichts zu sichern.
+        async saveAndSettle(token) {
+          try { await window.__swHandle?.save(); } catch (e) {}
+          try { window.SWHost.saveSettled(String(token)); } catch (e) {}
+        },
         // Rechtschreibprüfung an/aus (nativ gesteuert, siehe EditorScreen).
         setSpellcheck(on, debounceMs) { setSpellcheck(!!on, debounceMs); },
       };

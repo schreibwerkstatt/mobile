@@ -28,14 +28,12 @@ interface BookDao {
 
 @Dao
 interface PageDao {
-    @Query("SELECT * FROM pages WHERE bookId = :bookId ORDER BY name COLLATE NOCASE")
-    fun observeForBook(bookId: Long): Flow<List<PageEntity>>
+    /** Ohne `html`/`plain`/`baseHtml`: bei jedem Autosave alle Texte eines Buchs zu laden, wäre teuer. */
+    @Query("SELECT id, name, updatedAt FROM pages WHERE bookId = :bookId ORDER BY name COLLATE NOCASE")
+    fun observeForBook(bookId: Long): Flow<List<PageSummary>>
 
     @Query("SELECT * FROM pages WHERE id = :id")
     suspend fun byId(id: Long): PageEntity?
-
-    @Query("SELECT * FROM pages WHERE id = :id")
-    fun observeById(id: Long): Flow<PageEntity?>
 
     @Upsert
     suspend fun upsertAll(pages: List<PageEntity>)
@@ -57,6 +55,9 @@ interface PageDao {
      */
     @Query("UPDATE pages SET updatedAt = :updatedAt, baseHtml = :baseHtml WHERE id = :id")
     suspend fun updateServerStamp(id: Long, updatedAt: String?, baseHtml: String?)
+
+    @Query("DELETE FROM pages WHERE id = :id")
+    suspend fun delete(id: Long)
 
     /** Serverseitig gelöschte Seiten entfernen — lokal-dirty Seiten bleiben (Pending-Write hat Vorrang). */
     @Query("DELETE FROM pages WHERE id IN (:ids) AND dirty = 0")
@@ -84,6 +85,21 @@ interface PageDao {
     suspend fun searchContent(bookId: Long, match: String): List<PageContentHit>
 }
 
+/** Abschnitt ohne Inhalt, für Listen. */
+data class PageSummary(
+    val id: Long,
+    val name: String?,
+    val updatedAt: String?,
+)
+
+/** Abgelehnte Änderung für die Einstellungen; [note] = `error_code`. */
+data class RejectedWrite(
+    val localId: Long,
+    val pageId: Long,
+    val pageName: String?,
+    val note: String?,
+)
+
 /** Treffer der Inhalts-Volltextsuche: Seite + markup-freier Snippet der Fundstelle. */
 data class PageContentHit(
     val id: Long,
@@ -108,7 +124,10 @@ interface PendingWriteDao {
     @Query("SELECT * FROM pending_writes WHERE status = :status ORDER BY createdAt ASC")
     suspend fun byStatus(status: String = PendingWriteEntity.STATUS_PENDING): List<PendingWriteEntity>
 
-    @Query("SELECT * FROM pending_writes WHERE pageId = :pageId ORDER BY createdAt DESC LIMIT 1")
+    @Query("SELECT * FROM pending_writes WHERE status IN (:statuses) ORDER BY createdAt ASC, localId ASC")
+    suspend fun byStatuses(statuses: List<String>): List<PendingWriteEntity>
+
+    @Query("SELECT * FROM pending_writes WHERE pageId = :pageId ORDER BY createdAt DESC, localId DESC LIMIT 1")
     suspend fun latestForPage(pageId: Long): PendingWriteEntity?
 
     @Query("SELECT * FROM pending_writes WHERE localId = :localId")
@@ -136,13 +155,21 @@ interface PendingWriteDao {
     @Query("UPDATE pending_writes SET sentAt = :sentAt WHERE localId = :localId AND sentAt IS NULL")
     suspend fun markSent(localId: Long, sentAt: Long)
 
-    @Query("SELECT COUNT(*) FROM pending_writes")
-    suspend fun count(): Int
+    /** Abschnitte mit irgendeinem Queue-Eintrag. */
+    @Query("SELECT COUNT(DISTINCT pageId) FROM pending_writes")
+    suspend fun countPages(): Int
 
-    fun observePending(): Flow<List<PendingWriteEntity>> = observeByStatus(PendingWriteEntity.STATUS_PENDING)
+    @Query("SELECT COUNT(DISTINCT pageId) FROM pending_writes WHERE status IN (:statuses)")
+    fun observeCount(statuses: List<String>): Flow<Int>
 
-    @Query("SELECT * FROM pending_writes WHERE status = :status ORDER BY createdAt ASC")
-    fun observeByStatus(status: String): Flow<List<PendingWriteEntity>>
+    @Query(
+        """
+        SELECT w.localId, w.pageId, p.name AS pageName, w.note
+        FROM pending_writes w LEFT JOIN pages p ON p.id = w.pageId
+        WHERE w.status = 'failed' ORDER BY w.createdAt ASC, w.localId ASC
+        """
+    )
+    fun observeRejected(): Flow<List<RejectedWrite>>
 
     @Query("UPDATE pending_writes SET status = :status, note = :note WHERE localId = :localId")
     suspend fun setStatus(localId: Long, status: String, note: String?)
@@ -197,6 +224,12 @@ interface ResearchOutboxDao {
     @Query("SELECT * FROM research_outbox WHERE bookId = :bookId ORDER BY createdAt DESC, localId DESC")
     fun observeForBook(bookId: Long): Flow<List<ResearchOutboxEntity>>
 
+    @Query("SELECT COUNT(*) FROM research_outbox")
+    suspend fun countAll(): Int
+
+    @Query("SELECT imagePath FROM research_outbox WHERE imagePath IS NOT NULL")
+    suspend fun imagePaths(): List<String>
+
     @Query("SELECT COUNT(*) FROM research_outbox WHERE status = 'pending'")
     suspend fun pendingCount(): Int
 
@@ -228,7 +261,7 @@ interface PendingIdeaDao {
     fun observeForBook(bookId: Long): Flow<List<PendingIdeaEntity>>
 
     @Query("SELECT COUNT(*) FROM pending_ideas")
-    fun observeCount(): Flow<Int>
+    suspend fun countAll(): Int
 
     @Query("SELECT COUNT(*) FROM pending_ideas WHERE status = :status")
     suspend fun count(status: String = PendingIdeaEntity.STATUS_PENDING): Int
@@ -260,6 +293,9 @@ interface PendingIdeaChangeDao {
 
     @Query("SELECT * FROM pending_idea_changes WHERE bookId = :bookId")
     fun observeForBook(bookId: Long): Flow<List<PendingIdeaChangeEntity>>
+
+    @Query("SELECT COUNT(*) FROM pending_idea_changes")
+    suspend fun countAll(): Int
 
     @Query("SELECT COUNT(*) FROM pending_idea_changes WHERE status = 'pending'")
     suspend fun pendingCount(): Int

@@ -6,6 +6,7 @@ import ch.schreibwerkstatt.mobile.data.db.PendingWriteEntity
 import ch.schreibwerkstatt.mobile.data.db.SyncCursorEntity
 import ch.schreibwerkstatt.mobile.data.net.NetworkClient
 import ch.schreibwerkstatt.mobile.data.prefs.SettingsStore
+import ch.schreibwerkstatt.mobile.data.resultOf
 import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -30,7 +31,7 @@ class SyncEngine(
     private val settings: SettingsStore,
     private val isOpenInEditor: (pageId: Long) -> Boolean = { false },
 ) {
-    suspend fun pullBook(bookId: Long, baseUrl: suspend () -> String): Result<Unit> = runCatching {
+    suspend fun pullBook(bookId: Long, baseUrl: suspend () -> String): Result<Unit> = resultOf {
         val api = net.content(baseUrl())
         var cursor = db.syncCursorDao().forBook(bookId)
         var since = cursor?.since
@@ -110,20 +111,21 @@ class SyncEngine(
     }
 
     /**
-     * Flush aller Pending-Writes (Status pending). Delegiert den eigentlichen
+     * Flush aller Writes mit einem der [statuses], älteste zuerst. Delegiert den eigentlichen
      * PUT an [putOne] (ContentRepository.flushOne), das den Write frisch aus der
      * Queue liest und 409/423 in Status übersetzt. Liefert Anzahl erfolgreich
      * bestätigter Writes. Wirft [putOne] (401), bricht der ganze Lauf ab.
      */
     suspend fun flushPending(
+        statuses: List<String> = PendingWriteEntity.AUTO_RETRY,
         putOne: suspend (localId: Long) -> SaveResult,
-    ): Result<Int> = runCatching {
-        val pending = db.pendingWriteDao().byStatus(PendingWriteEntity.STATUS_PENDING)
+    ): Result<Int> = resultOf {
+        val pending = db.pendingWriteDao().byStatuses(statuses)
         var ok = 0
         for (w in pending) {
             when (putOne(w.localId)) {
                 is SaveResult.Saved -> ok++
-                // Queued/Conflict/Locked: Status wurde in flushOne gesetzt; nicht abbrechen,
+                // Übrige: Status wurde in flushOne gesetzt; nicht abbrechen,
                 // damit andere Seiten trotzdem durchlaufen.
                 else -> Unit
             }

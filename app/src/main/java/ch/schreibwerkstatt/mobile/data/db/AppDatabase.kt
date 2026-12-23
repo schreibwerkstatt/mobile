@@ -22,7 +22,7 @@ import java.util.UUID
         PendingIdeaChangeEntity::class,
         IdeenCacheEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = true,
 )
 @TypeConverters(Converters::class)
@@ -143,5 +143,25 @@ val MIGRATION_6_7 = object : Migration(6, 7) {
     }
 }
 
+/**
+ * 7 → 8: `idempotencyKey` an der Recherche-Outbox. Bestehende Zeilen bekommen je eine
+ * frische UUID, damit auch ihre weiteren Versuche denselben Schlüssel tragen.
+ */
+val MIGRATION_7_8 = object : Migration(7, 8) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE research_outbox ADD COLUMN idempotencyKey TEXT NOT NULL DEFAULT ''")
+        val ids = mutableListOf<Long>()
+        db.query("SELECT localId FROM research_outbox").use { c ->
+            while (c.moveToNext()) ids += c.getLong(0)
+        }
+        for (id in ids) {
+            db.execSQL(
+                "UPDATE research_outbox SET idempotencyKey = ? WHERE localId = ?",
+                arrayOf<Any>(UUID.randomUUID().toString(), id),
+            )
+        }
+    }
+}
+
 /** Alle Migrationen in Reihenfolge — App und MigrationTest nutzen dieselbe Liste. */
-val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)

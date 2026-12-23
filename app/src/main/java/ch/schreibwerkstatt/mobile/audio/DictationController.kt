@@ -5,8 +5,9 @@ import android.media.MediaRecorder
 import android.os.Build
 import androidx.annotation.VisibleForTesting
 import ch.schreibwerkstatt.mobile.data.net.NetworkClient
-import ch.schreibwerkstatt.mobile.data.net.dto.ApiErrorDto
+import ch.schreibwerkstatt.mobile.data.net.parseApiError
 import ch.schreibwerkstatt.mobile.data.prefs.SettingsStore
+import ch.schreibwerkstatt.mobile.data.resultOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -20,8 +21,8 @@ import java.io.File
  * direkt als Roh-Bytes POSTbar. Segment-Grösse < 5 MB (Server-Limit).
  *
  * Stille-Erkennung (einfaches VAD): [currentAmplitude] liefert die Spitzen-
- * amplitude seit dem letzten Aufruf (MediaRecorder.getMaxAmplitude). Das
- * [EditorViewModel] pollt sie und beendet das Segment automatisch nach einer
+ * amplitude seit dem letzten Aufruf (MediaRecorder.getMaxAmplitude). Der
+ * [SilenceDetector] pollt sie und beendet das Segment automatisch nach einer
  * Sprechpause bzw. an einer Maximaldauer (Schutz vor dem 5-MB-Limit).
  */
 class DictationController(
@@ -106,10 +107,10 @@ class DictationController(
 
     private suspend fun transcribe(file: File, bookId: Long, pageId: Long?): Result<String> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            resultOf {
                 val baseUrl = settings.serverBaseUrlOnce() ?: error("Keine Server-URL")
                 val bytes = file.readBytes()
-                require(!segmentTooLarge(bytes.size)) { "stt_audio_too_large" }
+                if (segmentTooLarge(bytes.size)) throw SttException(413, SttError.AUDIO_TOO_LARGE)
                 val body = bytes.toRequestBody(mime.toMediaType())
                 val resp = net.stt(baseUrl).transcribe(bookId, pageId, body)
                 if (resp.isSuccessful) {
@@ -118,16 +119,11 @@ class DictationController(
                     // Whisper-Geisterphrase aus einem stillen Segment → verwerfen.
                     if (isLikelyHallucination(text, result?.uncertain)) "" else text
                 } else {
-                    val err = resp.errorBody()?.string()?.takeIf { it.isNotBlank() }?.let {
-                        runCatching { net.jsonParser.decodeFromString(ApiErrorDto.serializer(), it) }.getOrNull()
-                    }
-                    error(sttErrorMessage(resp.code(), err?.code))
+                    val err = parseApiError(resp.errorBody())
+                    throw SttException(resp.code(), sttError(resp.code(), err?.code))
                 }
             }
         }
-
-    private fun sttErrorMessage(httpCode: Int, code: String?): String =
-        Companion.sttErrorMessage(httpCode, code)
 
     companion object {
         /** Server-Limit pro Audiosegment (siehe routes/stt.js). */
@@ -190,15 +186,21 @@ class DictationController(
             return HALLUCINATION_PATTERNS.any { it.containsMatchIn(norm) }
         }
 
+        /** Fehlerursache aus `error_code`, sonst aus dem Status; null = unbekannt. */
         @VisibleForTesting
-        fun sttErrorMessage(httpCode: Int, code: String?): String = when (code ?: httpCode.toString()) {
-            "stt_disabled", "404" -> "Diktat ist auf dem Server deaktiviert."
-            "stt_audio_too_large", "413" -> "Audiosegment zu gross (max 5 MB)."
-            "stt_unsupported_audio", "415" -> "Audioformat nicht unterstützt."
-            "stt_timeout", "408" -> "Transkription hat zu lange gedauert."
-            "stt_upstream", "STT_UPSTREAM", "502" -> "STT-Dienst nicht erreichbar."
-            "NO_BOOK_ACCESS", "403" -> "Kein Zugriff auf dieses Buch."
-            else -> "Transkription fehlgeschlagen (HTTP $httpCode)."
+        fun sttError(httpCode: Int, code: String?): SttError? = when (code ?: httpCode.toString()) {
+            "stt_disabled", "404" -> SttError.DISABLED
+            "stt_audio_too_large", "413" -> SttError.AUDIO_TOO_LARGE
+            "stt_unsupported_audio", "415" -> SttError.UNSUPPORTED_AUDIO
+            "stt_timeout", "408" -> SttError.TIMEOUT
+            "stt_upstream", "STT_UPSTREAM", "502" -> SttError.UPSTREAM
+            "NO_BOOK_ACCESS", "403" -> SttError.NO_ACCESS
+            else -> null
         }
     }
 }
+
+/** Bekannte Ursachen einer gescheiterten Transkription; die Texte liegen in `UiError`. */
+enum class SttError { DISABLED, AUDIO_TOO_LARGE, UNSUPPORTED_AUDIO, TIMEOUT, UPSTREAM, NO_ACCESS }
+
+class SttException(val status: Int, val reason: SttError?) : RuntimeException("STT HTTP $status")

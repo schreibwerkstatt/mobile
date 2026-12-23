@@ -12,6 +12,8 @@ import ch.schreibwerkstatt.mobile.data.net.NetworkClient
 import ch.schreibwerkstatt.mobile.data.prefs.SettingsStore
 import ch.schreibwerkstatt.mobile.data.prefs.ThemeMode
 import ch.schreibwerkstatt.mobile.data.prefs.TokenStore
+import ch.schreibwerkstatt.mobile.data.repo.ContentRepository
+import ch.schreibwerkstatt.mobile.data.resultOf
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -45,6 +47,7 @@ class SettingsViewModel(
     private val settings: SettingsStore,
     private val tokenStore: TokenStore,
     private val network: NetworkClient,
+    private val repo: ContentRepository,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(SettingsUiState(deviceName = tokenStore.deviceName() ?: "—"))
@@ -55,7 +58,7 @@ class SettingsViewModel(
             val base = settings.serverBaseUrlOnce().orEmpty()
             _state.update { it.copy(serverUrl = base, deviceId = settings.deviceId()) }
             if (base.isNotBlank()) {
-                val cfg = runCatching { network.config(base).config() }
+                val cfg = resultOf { network.config(base).config() }
                 val status = cfg
                     .map { if (it.stt?.enabled == true) SttStatus.ENABLED else SttStatus.DISABLED }
                     .getOrElse { SttStatus.UNKNOWN }
@@ -97,12 +100,21 @@ class SettingsViewModel(
         viewModelScope.launch { settings.setSwipeToHistory(enabled) }
     }
 
+    /** Abgelehnte Änderung erneut senden; scheitert sie wieder, bleibt sie in der Liste. */
+    fun retryRejected(localId: Long) {
+        viewModelScope.launch { repo.retryRejected(localId) }
+    }
+
+    fun discardRejected(localId: Long) {
+        viewModelScope.launch { repo.discardRejected(localId) }
+    }
+
     /** Lokales Abmelden: nur den Token verwerfen (kein Server-Revoke). */
     fun signOut() = tokenStore.clear()
 
     companion object {
         fun factory(locator: ServiceLocator): ViewModelProvider.Factory = viewModelFactory {
-            initializer { SettingsViewModel(locator.settings, locator.tokenStore, locator.network) }
+            initializer { SettingsViewModel(locator.settings, locator.tokenStore, locator.network, locator.repository) }
         }
     }
 }

@@ -80,12 +80,12 @@ class OfflineQueueDaoTest {
         assertEquals("lektor@x.ch", locked.note)
     }
 
-    @Test fun `observePending reflects live count`() = runTest {
-        assertEquals(0, pending.observePending().first().size)
+    @Test fun `observeCount reflects live count`() = runTest {
+        assertEquals(0, pending.observeCount(PendingWriteEntity.AUTO_RETRY).first())
         val id = pending.insert(write(pageId = 10, createdAt = 1))
-        assertEquals(1, pending.observePending().first().size)
+        assertEquals(1, pending.observeCount(PendingWriteEntity.AUTO_RETRY).first())
         pending.delete(id)
-        assertEquals(0, pending.observePending().first().size)
+        assertEquals(0, pending.observeCount(PendingWriteEntity.AUTO_RETRY).first())
     }
 
     @Test fun `latestForPage returns the newest write`() = runTest {

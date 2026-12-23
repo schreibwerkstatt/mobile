@@ -18,7 +18,7 @@ jobs:
 
       # Compile-Target ist JDK 17 (siehe CLAUDE.md / build.gradle.kts).
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -29,6 +29,16 @@ jobs:
       # Pflicht-Check des Projekts: Debug-APK muss bauen.
       - name: Assemble debug APK
         run: ./gradlew assembleDebug --stacktrace
+
+      # Robolectric lädt sein android-all-JAR beim ersten Lauf von Maven Central nach
+      # ~/.m2 — ausserhalb des Gradle-Caches. Ohne eigenen Cache holt jeder Lauf es neu,
+      # und ein 429 von repo1.maven.org lässt sämtliche Robolectric-Tests scheitern.
+      - name: Cache Robolectric runtime
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: robolectric-
 
       # Flavor-Dimension `distribution`: `testDebugUnitTest` gibt es nicht mehr.
       # Die Tests unter app/src/test sind flavor-unabhängig, darum reicht der Github-Flavor.
@@ -61,7 +71,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'

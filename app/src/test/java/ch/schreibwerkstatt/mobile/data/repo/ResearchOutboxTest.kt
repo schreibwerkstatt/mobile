@@ -157,6 +157,28 @@ class ResearchOutboxTest {
         assertEquals(1, db.researchOutboxDao().pending().size)
     }
 
+    @Test fun `an item the server keeps failing on does not block the others`() = runTest {
+        val src = File(ctx.cacheDir, "boom.png").apply { writeBytes(byteArrayOf(9)) }
+        fake.imageStatus = 500
+        repo.capture(draft(title = "Bild", image = Uri.fromFile(src)))
+
+        assertEquals(CaptureOutcome.Saved, repo.capture(draft(title = "Danach")))
+
+        assertEquals("nur das Bild wartet noch", ResearchOutboxEntity.STEP_IMAGE, db.researchOutboxDao().pending().single().step)
+        assertEquals("Worker versucht es erneut", ResearchOutbox.FlushStop.OFFLINE, outbox.flush())
+    }
+
+    @Test fun `unreadable image is refused instead of saving without it`() = runTest {
+        val gone = Uri.fromFile(File(ctx.cacheDir, "gibt-es-nicht.png"))
+
+        val r = repo.capture(draft(title = "Bild", image = gone))
+
+        assertEquals(CaptureOutcome.Rejected(ResearchRepository.CODE_IMAGE_UNREADABLE), r)
+        assertTrue(fake.creates.isEmpty())
+        assertTrue(db.researchOutboxDao().pending().isEmpty())
+        assertTrue(File(ctx.filesDir, "outbox-media").listFiles().orEmpty().isEmpty())
+    }
+
     @Test fun `rejection is reported and nothing stays queued`() = runTest {
         fake.statusNext = 403
         fake.errorCodeNext = "INSUFFICIENT_ROLE"
@@ -178,9 +200,65 @@ class ResearchOutboxTest {
         assertEquals(1, fake.creates.size)
     }
 
-    @Test fun `list asks the server for its maximum`() = runTest {
-        repo.list(bookId).getOrThrow()
-        assertTrue(fake.lists.single().contains("limit=${ResearchApi.LIST_LIMIT}"))
+    @Test fun `lost create response is retried with the same key and creates nothing twice`() = runTest {
+        fake.loseNextResponse = true
+        assertEquals(CaptureOutcome.Queued, repo.capture(draft(url = "https://example.org/a", note = "n")))
+
+        assertEquals(ResearchOutbox.FlushStop.DONE, outbox.flush())
+
+        assertEquals(2, fake.keys.size)
+        assertEquals(1, fake.keys.toSet().size)
+        assertEquals("nur ein Fundstück", 1, fake.byKey.size)
+        assertTrue(db.researchOutboxDao().pending().isEmpty())
+    }
+
+    @Test fun `each capture has its own key and save anyway keeps it`() = runTest {
+        repo.capture(draft(title = "A"))
+        repo.capture(draft(title = "B"))
+        assertEquals(2, fake.keys.toSet().size)
+
+        fake.duplicateTitle = "Schon da"
+        val r = repo.capture(draft(url = "https://example.org/a")) as CaptureOutcome.Duplicate
+        repo.resolveDuplicate(r.localId, keep = true)
+        assertEquals(fake.keys[2], fake.keys[3])
+    }
+
+    @Test fun `list loads the full board form page by page`() = runTest {
+        fake.itemCount = ResearchApi.LIST_LIMIT + 5
+
+        val r = repo.list(bookId).getOrThrow()
+
+        assertEquals(ResearchApi.LIST_LIMIT + 5, r.items.size)
+        assertFalse(r.truncated)
+        assertEquals(2, fake.lists.size)
+        assertTrue(fake.lists.all { "view=board" in it && "limit=${ResearchApi.LIST_LIMIT}" in it })
+        assertTrue("offset=${ResearchApi.LIST_LIMIT}" in fake.lists[1])
+    }
+
+    @Test fun `list on a server without offset stops and says it is truncated`() = runTest {
+        fake.itemCount = ResearchApi.LIST_LIMIT + 5
+        fake.ignoresOffset = true
+
+        val r = repo.list(bookId).getOrThrow()
+
+        assertEquals(ResearchApi.LIST_LIMIT, r.items.size)
+        assertTrue(r.truncated)
+        assertEquals(2, fake.lists.size)
+    }
+
+    @Test fun `list falls back to the client form when the token may not see the board`() = runTest {
+        fake.itemCount = 3
+        fake.boardForbidden = true
+
+        assertEquals(3, repo.list(bookId).getOrThrow().items.size)
+        assertFalse("view=" in fake.lists.last())
+    }
+
+    @Test fun `list does not retry other refusals`() = runTest {
+        fake.statusNext = 403
+        fake.errorCodeNext = "NO_BOOK_ACCESS"
+        assertTrue(repo.list(bookId).isFailure)
+        assertTrue(fake.lists.isEmpty())
     }
 }
 
@@ -196,6 +274,14 @@ private class FakeResearchServer : Dispatcher() {
     var errorCodeNext: String? = null
     var duplicateTitle: String? = null
     var rejectImage = false
+    var imageStatus: Int? = null
+    /** Legt an, die Antwort geht aber verloren. */
+    var loseNextResponse = false
+    val keys = mutableListOf<String?>()
+    val byKey = mutableMapOf<String, String>()
+    var itemCount = 0
+    var ignoresOffset = false
+    var boardForbidden = false
     private var nextId = 1L
 
     override fun dispatch(request: RecordedRequest): MockResponse {
@@ -213,11 +299,20 @@ private class FakeResearchServer : Dispatcher() {
         return when {
             request.method == "GET" && path.startsWith("/research?") -> {
                 lists += path
-                ok("[]")
+                val url = request.requestUrl!!
+                if (boardForbidden && url.queryParameter("view") == "board") {
+                    return MockResponse().setResponseCode(403).setBody("""{"error_code":"DEVICE_SCOPE_FORBIDDEN"}""")
+                }
+                val offset = if (ignoresOffset) 0 else url.queryParameter("offset")?.toInt() ?: 0
+                val limit = url.queryParameter("limit")!!.toInt()
+                ok((1..itemCount).drop(offset).take(limit).joinToString(",", "[", "]") { """{"id":$it}""" })
             }
             request.method == "POST" && path == "/research" -> {
                 val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
                 creates += body
+                val key = request.getHeader("Idempotency-Key")
+                keys += key
+                byKey[key]?.let { return ok(it) }
                 val forced = body["allow_duplicate"]?.jsonPrimitive?.boolean == true
                 val dup = duplicateTitle
                 if (dup != null && !forced && "urls" in body) {
@@ -225,11 +320,19 @@ private class FakeResearchServer : Dispatcher() {
                         """{"error_code":"DUPLICATE_URL","existing_id":42,"params":{"existing_id":42,"title":"$dup"}}"""
                     )
                 } else {
-                    ok("""{"id":${nextId++},"book_id":7,"kind":"link","urls":[]}""")
+                    val item = """{"id":${nextId++},"book_id":7,"kind":"link","urls":[]}"""
+                    if (key != null) byKey[key] = item
+                    if (loseNextResponse) {
+                        loseNextResponse = false
+                        MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+                    } else {
+                        ok(item)
+                    }
                 }
             }
             request.method == "POST" && path.endsWith("/image") -> {
                 uploads += Triple(path, request.getHeader("Content-Type").orEmpty(), request.bodySize.toInt())
+                imageStatus?.let { return MockResponse().setResponseCode(it) }
                 if (rejectImage) MockResponse().setResponseCode(400).setBody("""{"error_code":"IMAGE_INVALID"}""")
                 else ok("""{"id":1,"kind":"image","has_image":true}""")
             }

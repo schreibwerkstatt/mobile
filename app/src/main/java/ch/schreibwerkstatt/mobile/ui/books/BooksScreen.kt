@@ -72,6 +72,7 @@ fun BooksScreen(
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val online by coordinator.online.collectAsStateWithLifecycle()
     val pendingCount by coordinator.pendingCount.collectAsStateWithLifecycle()
+    val rejected by coordinator.rejected.collectAsStateWithLifecycle()
     val loadError by vm.loadError.collectAsStateWithLifecycle()
     val message by vm.message.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.enterAlwaysScrollBehavior()
@@ -113,7 +114,7 @@ fun BooksScreen(
                     },
                     scrollBehavior = scrollBehavior,
                 )
-                SyncStatusBar(online = online, pendingCount = pendingCount)
+                SyncStatusBar(online = online, pendingCount = pendingCount, rejectedCount = rejected.size)
                 if (books.isNotEmpty()) {
                     SearchField(
                         query = query,

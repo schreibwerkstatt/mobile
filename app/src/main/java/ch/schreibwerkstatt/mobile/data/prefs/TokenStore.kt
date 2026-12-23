@@ -54,19 +54,13 @@ class TokenStore(context: Context) {
 
     fun deviceName(): String? = prefs.getString(KEY_DEVICE_NAME, null)
 
-    fun save(plainToken: String, deviceName: String?, tokenId: Long?) {
+    fun save(plainToken: String, deviceName: String?) {
         prefs.edit()
             .putString(KEY_TOKEN, plainToken)
             .putString(KEY_DEVICE_NAME, deviceName)
-            .apply {
-                if (tokenId != null) putLong(KEY_TOKEN_ID, tokenId) else remove(KEY_TOKEN_ID)
-            }
             .apply()
         _isPaired.value = true
     }
-
-    fun tokenId(): Long? =
-        if (prefs.contains(KEY_TOKEN_ID)) prefs.getLong(KEY_TOKEN_ID, -1L).takeIf { it >= 0 } else null
 
     /** Lokales Abmelden — nur den Token verwerfen (kein Server-Revoke). */
     fun clear() {
@@ -78,6 +72,5 @@ class TokenStore(context: Context) {
         const val PREFS_NAME = "sw_secure_token"
         const val KEY_TOKEN = "device_token"
         const val KEY_DEVICE_NAME = "device_name"
-        const val KEY_TOKEN_ID = "token_id"
     }
 }

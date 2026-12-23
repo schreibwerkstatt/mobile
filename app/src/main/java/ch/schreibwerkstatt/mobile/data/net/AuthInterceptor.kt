@@ -27,10 +27,13 @@ class AuthInterceptor(
             .header("X-Client-Device", ClientInfo.deviceName)
             .header("User-Agent", USER_AGENT)
 
-        token()?.let { builder.header("Authorization", "Bearer $it") }
+        val sent = token()
+        sent?.let { builder.header("Authorization", "Bearer $it") }
 
         val response = chain.proceed(builder.build())
-        if (response.code == 401) {
+        // Nur wenn das abgelehnte Token noch das aktuelle ist: Eine verspätete Antwort auf
+        // das alte Token (langsamer Abruf, währenddessen neu gekoppelt) löschte sonst das neue.
+        if (response.code == 401 && sent == token()) {
             // Token ungültig/widerrufen → lokal verwerfen. isPaired=false triggert
             // die Navigation zurück zum Pairing.
             onUnauthorized()
@@ -44,8 +47,16 @@ class AuthInterceptor(
          * (`req.get('user-agent')` → `upsertDevice`). Ersetzt den OkHttp-Default
          * (`okhttp/x.y.z`), der dort sonst nichtssagend erschiene.
          */
-        val USER_AGENT: String =
-            "Schreibwerkstatt-Android/${BuildConfig.VERSION_NAME} " +
-                "(${Build.MANUFACTURER} ${Build.MODEL}; Android ${Build.VERSION.RELEASE})"
+        val USER_AGENT: String = userAgent(Build.MANUFACTURER, Build.MODEL, Build.VERSION.RELEASE)
+
+        /**
+         * Die Build-Angaben stammen vom Hersteller und sind nicht garantiert ASCII — OkHttp
+         * wirft bei anderen Zeichen auf JEDEM Request (siehe [ClientInfo.sanitize]).
+         */
+        internal fun userAgent(manufacturer: String?, model: String?, release: String?): String {
+            fun clean(raw: String?) = raw?.let(ClientInfo::sanitize) ?: "?"
+            return "Schreibwerkstatt-Android/${BuildConfig.VERSION_NAME} " +
+                "(${clean(manufacturer)} ${clean(model)}; Android ${clean(release)})"
+        }
     }
 }

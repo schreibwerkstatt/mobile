@@ -5,6 +5,7 @@ import ch.schreibwerkstatt.mobile.data.net.DictionaryAddRequest
 import ch.schreibwerkstatt.mobile.data.net.LtCheckRequest
 import ch.schreibwerkstatt.mobile.data.net.NetworkClient
 import ch.schreibwerkstatt.mobile.data.prefs.SettingsStore
+import ch.schreibwerkstatt.mobile.data.resultOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -32,7 +33,7 @@ class SpellcheckClient(
      */
     suspend fun check(text: String, language: String?, bookId: Long, pageId: Long): Result<String> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            resultOf {
                 require(!textTooLarge(text.length)) { "lt_text_too_large" }
                 val baseUrl = settings.serverBaseUrlOnce() ?: error("Keine Server-URL")
                 val resp = net.languagetool(baseUrl).check(
@@ -60,7 +61,7 @@ class SpellcheckClient(
      */
     suspend fun addWord(word: String, lang: String?): Result<Boolean> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            resultOf {
                 val baseUrl = settings.serverBaseUrlOnce() ?: error("Keine Server-URL")
                 val normalized = lang?.trim()?.takeIf { it.isNotEmpty() && it != "auto" } ?: "*"
                 net.languagetool(baseUrl)

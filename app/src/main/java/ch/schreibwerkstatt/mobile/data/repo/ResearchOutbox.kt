@@ -4,6 +4,7 @@ import ch.schreibwerkstatt.mobile.data.db.AppDatabase
 import ch.schreibwerkstatt.mobile.data.db.ResearchOutboxEntity
 import ch.schreibwerkstatt.mobile.data.net.ApiJson
 import ch.schreibwerkstatt.mobile.data.net.NetworkClient
+import ch.schreibwerkstatt.mobile.data.net.isTransientStatus
 import ch.schreibwerkstatt.mobile.data.net.parseApiError
 import ch.schreibwerkstatt.mobile.data.net.dto.CreateResearchRequest
 import ch.schreibwerkstatt.mobile.data.net.dto.ResearchScrapeRequest
@@ -39,16 +40,19 @@ data class ResearchCaptureOp(
  * Regeln:
  * - **Seriell, unter einem Mutex**; Folgeschritte (Bild, Text nachladen) laufen erst,
  *   wenn das Fundstück angelegt ist.
- * - **Netzfehler, 408/429/5xx** stoppen den Lauf, die Zeile bleibt (nächster Lauf).
+ * - **Netzfehler und 429** stoppen den Lauf, die Zeile bleibt (nächster Lauf).
  *   **401** stoppt ebenfalls (der AuthInterceptor hat das Token verworfen).
+ * - **408/5xx** lassen nur diese Zeile für den Lauf aus: Ein Fundstück, an dem der Server
+ *   jedes Mal scheitert (z.B. ein Bild), darf die übrigen nicht dauerhaft aufhalten.
  * - **`409 DUPLICATE_URL`** → [ResearchOutboxEntity.STATUS_DUPLICATE]: die UI fragt
  *   «trotzdem speichern?» (`allow_duplicate`) oder «verwerfen».
  * - **Andere 4xx** → [ResearchOutboxEntity.STATUS_FAILED] mit `error_code`; der Lauf geht weiter.
  * - **Text nachladen ist Beiwerk:** jede Server-Antwort ausser 401/503 beendet die Zeile.
  *
- * `POST research` kennt (anders als `POST ideen`) keinen `Idempotency-Key`: geht die
- * Antwort verloren, legt die Wiederholung ein zweites Fundstück an — bei Links fängt
- * das der Server als `409 DUPLICATE_URL` ab, die UI fragt dann nach.
+ * Jeder Anlege-Versuch einer Zeile trägt denselben `Idempotency-Key`
+ * ([ResearchOutboxEntity.idempotencyKey]), auch «trotzdem speichern»: geht die Antwort
+ * verloren, liefert der Server das erste Fundstück erneut statt doppelt anzulegen oder
+ * `409` auf sich selbst zu melden. Abweisungen merkt er sich nicht.
  */
 class ResearchOutbox(
     private val db: AppDatabase,
@@ -76,8 +80,9 @@ class ResearchOutbox(
     suspend fun flush(): FlushStop = mutex.withLock {
         val base = settings.serverBaseUrlOnce() ?: return@withLock FlushStop.NO_SERVER
         var stop: FlushStop? = null
+        val skipped = mutableSetOf<Long>()
         while (stop == null) {
-            val row = dao.pending().firstOrNull() ?: break
+            val row = dao.pending().firstOrNull { it.localId !in skipped } ?: break
             val step = try {
                 send(base, row)
             } catch (e: CancellationException) {
@@ -96,11 +101,12 @@ class ResearchOutbox(
             }
             stop = when (step) {
                 Step.Next -> null
+                Step.Skip -> { skipped += row.localId; null }
                 Step.Offline -> FlushStop.OFFLINE
                 Step.Unauthorized -> FlushStop.UNAUTHORIZED
             }
         }
-        stop ?: FlushStop.DONE
+        stop ?: if (skipped.isEmpty()) FlushStop.DONE else FlushStop.OFFLINE
     }
 
     /** Zeile samt lokaler Bildkopie verwerfen. */
@@ -110,7 +116,7 @@ class ResearchOutbox(
         row.imagePath?.let { withContext(Dispatchers.IO) { File(it).delete() } }
     }
 
-    private enum class Step { Next, Offline, Unauthorized }
+    private enum class Step { Next, Skip, Offline, Unauthorized }
 
     private fun isDecodable(row: ResearchOutboxEntity): Boolean =
         runCatching { json.decodeFromString(ResearchCaptureOp.serializer(), row.payload) }.isSuccess
@@ -120,7 +126,7 @@ class ResearchOutbox(
         val api = net.research(base)
         return when (row.step) {
             ResearchOutboxEntity.STEP_CREATE -> {
-                val resp = api.create(op.request)
+                val resp = api.create(row.idempotencyKey, op.request)
                 val item = resp.body()
                 if (resp.isSuccessful && item != null) {
                     next(row, op, item.id, after = ResearchOutboxEntity.STEP_CREATE)
@@ -173,7 +179,8 @@ class ResearchOutbox(
 
     private suspend fun rejected(row: ResearchOutboxEntity, status: Int, code: String?): Step = when {
         status == 401 -> Step.Unauthorized
-        status == 408 || status == 429 || status >= 500 -> Step.Offline
+        status == 429 -> Step.Offline
+        isTransientStatus(status) -> Step.Skip
         else -> {
             dao.setStatus(row.localId, ResearchOutboxEntity.STATUS_FAILED, code ?: "HTTP $status")
             Step.Next

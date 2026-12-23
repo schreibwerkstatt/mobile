@@ -1,63 +1,40 @@
 package ch.schreibwerkstatt.mobile.ui.editor
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.Intent
+import android.content.Context
 import android.content.pm.PackageManager
-import android.net.Uri
-import android.provider.Settings
-import android.webkit.RenderProcessGoneDetail
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import ch.schreibwerkstatt.mobile.ui.theme.LocalAppDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imeAnimationTarget
-import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.HorizontalRule
+import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SyncProblem
@@ -68,16 +45,12 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -90,33 +63,17 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.platform.LocalDensity
-import android.content.Context
-import android.os.Build
-import android.os.VibrationEffect
-import android.os.Vibrator
-import android.os.VibratorManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.DialogProperties
-import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.roundToInt
-import kotlin.math.sin
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -125,21 +82,19 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.webkit.WebViewAssetLoader
 import ch.schreibwerkstatt.mobile.R
-import ch.schreibwerkstatt.mobile.editor.EditorBridge
 import ch.schreibwerkstatt.mobile.locator
 import ch.schreibwerkstatt.mobile.ui.components.SkeletonParagraphs
 import ch.schreibwerkstatt.mobile.ui.components.SyncStatusBar
-import ch.schreibwerkstatt.mobile.ui.components.formatServerTime
 import ch.schreibwerkstatt.mobile.ui.components.message
 import ch.schreibwerkstatt.mobile.ui.components.pageFlipGestures
+import ch.schreibwerkstatt.mobile.ui.components.saveRejectionText
+import ch.schreibwerkstatt.mobile.ui.theme.LocalAppDarkTheme
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.json.JSONObject
-
-private const val APP_ORIGIN = "https://appassets.androidplatform.net"
-private const val APP_ORIGIN_HOST = "appassets.androidplatform.net"
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -160,12 +115,13 @@ fun EditorScreen(
     val coordinator = remember(context) { context.locator.syncCoordinator }
     val online by coordinator.online.collectAsStateWithLifecycle()
     val pendingCount by coordinator.pendingCount.collectAsStateWithLifecycle()
+    val rejected by coordinator.rejected.collectAsStateWithLifecycle()
     val snackbarHost = remember { SnackbarHostState() }
-    val webViewRef = remember { mutableStateOf<WebView?>(null) }
+    val currentWeb = remember { mutableStateOf<EditorWebHandle?>(null) }
     val appScope = context.locator.applicationScope
 
-    // evaluateJavascript-Helfer (UI-Thread).
-    val evalJs: (String) -> Unit = { js -> webViewRef.value?.post { webViewRef.value?.evaluateJavascript(js, null) } }
+    // JS in der gerade angezeigten WebView (Toolbar, Diktat, Schreiblinie …).
+    val evalJs: (String) -> Unit = { js -> currentWeb.value?.evalJs(js) }
 
     val spellcheckStrings = rememberSpellcheckStrings()
 
@@ -190,8 +146,6 @@ fun EditorScreen(
     // bzw. Hinweis auf die App-Einstellungen bei dauerhafter Ablehnung.
     var showMicRationale by rememberSaveable { mutableStateOf(false) }
     var showMicBlocked by rememberSaveable { mutableStateOf(false) }
-    // Zweite Bestätigung vor „Server übernehmen" (verwirft die lokale Fassung).
-    var showDiscardConfirm by rememberSaveable { mutableStateOf(false) }
 
     // Generation der WebView: hochgezählt, wenn sie neu aufgebaut werden muss
     // (Renderer-Absturz, „Erneut versuchen" nach Boot-Fehler). Teil des `key()`
@@ -388,7 +342,7 @@ fun EditorScreen(
       ) {
         // Persistenter Offline-/Pending-Streifen — gerade im Editor wichtig, wo sonst
         // nur eine einmalige „Offline gespeichert"-Snackbar den Zustand andeutet.
-        SyncStatusBar(online = online, pendingCount = pendingCount)
+        SyncStatusBar(online = online, pendingCount = pendingCount, rejectedCount = rejected.size)
         Box(
             Modifier
                 .fillMaxWidth()
@@ -446,36 +400,38 @@ fun EditorScreen(
                     // Stand). Ändert sich ein Schlüssel, räumt `onClose` die alte
                     // WebView mit Schliess-Save ab und es entsteht eine neue.
                     key(b.dir, darkTheme, spellcheckStrings, uiLanguage, webViewGeneration) {
+                        // Eigener JS-Kanal je WebView: Die Bridge einer abgeräumten WebView
+                        // muss ihrer eigenen antworten, nicht der inzwischen angezeigten.
+                        val web = remember { EditorWebHandle() }
                         val bridge = remember {
-                            vm.newBridge(evalJs, darkTheme, spellcheckStrings, uiLanguage)
+                            vm.newBridge(web::evalJs, darkTheme, spellcheckStrings, uiLanguage)
                         }
                         EditorWebView(
                             bundleDir = b.dir,
                             bridge = bridge,
                             darkTheme = darkTheme,
                             onWebViewCreated = {
-                                webViewRef.value = it
+                                web.attach(it)
+                                currentWeb.value = web
                                 vm.onWebViewCreated()
                             },
-                            onRendererGone = { dead ->
+                            onRendererGone = {
                                 // Tote WebView sofort aus dem JS-Pfad nehmen, dann neu aufbauen.
-                                if (webViewRef.value === dead) webViewRef.value = null
+                                web.rendererGone()
+                                if (currentWeb.value === web) currentWeb.value = null
                                 vm.onRendererGone()
                                 webViewGeneration++
                             },
-                            onClose = { wv ->
+                            onClose = {
                                 // Einziger, verlässlicher Schliess-Save (Back, Verlauf,
-                                // Wisch-Navigation, Neuaufbau): finalen Save anstossen und
-                                // kurz warten, bis der Editor ihn an die Bridge übergeben
-                                // hat — erst DANN die WebView abräumen, damit die
-                                // (asynchrone) JS-Save-Kette die Übergabe sicher erreicht.
-                                // Persist/Flush läuft im applicationScope weiter und
-                                // überlebt das destroy(); der ganze Ablauf hängt am
-                                // applicationScope, nicht am (ggf. gecancelten) viewModelScope.
-                                if (webViewRef.value === wv) webViewRef.value = null
+                                // Wisch-Navigation, Neuaufbau): erst wenn der Editor alles
+                                // lokal gesichert hat, wird die WebView abgeräumt. Der
+                                // Netz-Flush läuft danach im applicationScope weiter; auch
+                                // dieser Ablauf hängt am applicationScope, nicht am (ggf.
+                                // gecancelten) viewModelScope.
+                                if (currentWeb.value === web) currentWeb.value = null
                                 appScope.launch(Dispatchers.Main) {
-                                    vm.saveBeforeClose { js -> wv.evaluateJavascript(js, null) }
-                                    wv.destroy()
+                                    try { bridge.saveBeforeClose() } finally { web.destroy() }
                                 }
                             },
                         )
@@ -535,145 +491,34 @@ fun EditorScreen(
       }
     }
 
-    // Konflikt-Dialog (409): beide Fassungen vergleichen, dann bewusst wählen,
-    // welche bestehen bleibt (Server übernehmen ODER eigene Fassung durchsetzen).
+    // Konflikt (409): beide Fassungen vergleichen, dann bewusst wählen, welche bleibt.
     state.conflict?.let { c ->
-        val editorName = c.serverEditorName ?: stringResource(R.string.editor_conflict_someone)
-        val updatedAt = c.serverUpdatedAt?.let(::formatServerTime)
-            ?: stringResource(R.string.editor_conflict_unknown_time)
-        val emptyLabel = stringResource(R.string.editor_conflict_empty)
-        val busy = state.resolving
-        val localText = state.conflictLocalText
-        val serverText = state.conflictServerText
-        AlertDialog(
-            // Kein Schliessen per Antippen daneben: der Konflikt verlangt eine bewusste
-            // Wahl. Zurück-Taste schliesst weiterhin (Topbar-Hinweis öffnet erneut).
-            onDismissRequest = vm::dismissConflict,
-            properties = DialogProperties(dismissOnClickOutside = false),
-            title = { Text(stringResource(R.string.editor_conflict_title)) },
-            text = {
-                Column {
-                    Text(stringResource(R.string.editor_conflict_message, editorName, updatedAt))
-                    Spacer(Modifier.height(16.dp))
-                    when {
-                        state.conflictLoading -> Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(12.dp))
-                            Text(stringResource(R.string.editor_conflict_loading))
-                        }
-                        // Vorschau nicht ladbar (z.B. offline): kein irreführendes
-                        // «(leer)» für beide Fassungen, sondern Hinweis + erneuter Versuch.
-                        state.conflictPreviewFailed || localText == null || serverText == null -> Column {
-                            Text(
-                                stringResource(R.string.editor_conflict_preview_failed),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            TextButton(onClick = vm::retryConflictPreview, enabled = !busy) {
-                                Text(stringResource(R.string.editor_conflict_preview_retry))
-                            }
-                        }
-                        else -> {
-                            ConflictVersionBlock(
-                                label = stringResource(R.string.editor_conflict_your_version),
-                                text = localText.ifBlank { emptyLabel },
-                            )
-                            Spacer(Modifier.height(12.dp))
-                            ConflictVersionBlock(
-                                label = stringResource(R.string.editor_conflict_server_version),
-                                text = serverText.ifBlank { emptyLabel },
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                // Destruktiv (verwirft die lokale Fassung) → Fehlerfarbe + Rückfrage.
-                TextButton(
-                    onClick = { showDiscardConfirm = true },
-                    enabled = !busy,
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                ) { Text(stringResource(R.string.editor_conflict_load_server)) }
-            },
-            dismissButton = {
-                // Eigene Fassung durchsetzen (überschreibt den Server). Der Editor zeigt
-                // sie bereits an, daher kein setPage nötig.
-                TextButton(onClick = vm::resolveConflictWithLocal, enabled = !busy) {
-                    Text(stringResource(R.string.editor_conflict_keep_local))
+        ConflictDialog(
+            conflict = c,
+            state = state,
+            onDismiss = vm::dismissConflict,
+            onRetryPreview = vm::retryConflictPreview,
+            onKeepLocal = vm::resolveConflictWithLocal,
+            onLoadServer = {
+                vm.resolveConflictWithServer { html ->
+                    // Server-Stand still in den Editor spielen (kein erneuter Save).
+                    val payload = JSONObject().put("id", pageId).put("html", html).toString()
+                    evalJs("window.__sw && window.__sw.loadServerPage(${jsString(payload)});")
                 }
             },
         )
     }
 
-    // Rückfrage vor „Server übernehmen": die lokale Fassung geht unwiderruflich verloren.
-    if (showDiscardConfirm && state.conflict != null) {
-        AlertDialog(
-            onDismissRequest = { showDiscardConfirm = false },
-            properties = DialogProperties(dismissOnClickOutside = false),
-            title = { Text(stringResource(R.string.editor_conflict_discard_title)) },
-            text = { Text(stringResource(R.string.editor_conflict_discard_message)) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showDiscardConfirm = false
-                        vm.resolveConflictWithServer { html ->
-                            // Server-Stand still in den Editor spielen (kein erneuter Save).
-                            val payload = JSONObject().put("id", pageId).put("html", html).toString()
-                            evalJs("window.__sw && window.__sw.loadServerPage(${jsString(payload)});")
-                        }
-                    },
-                    enabled = !state.resolving,
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                ) { Text(stringResource(R.string.editor_conflict_discard_confirm)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDiscardConfirm = false }) {
-                    Text(stringResource(R.string.action_cancel))
-                }
-            },
-        )
-    }
-
-    // Mikrofon-Begründung: vor erneuter Anfrage erklären, wozu das Diktat das Mikrofon braucht.
     if (showMicRationale) {
-        AlertDialog(
-            onDismissRequest = { showMicRationale = false },
-            title = { Text(stringResource(R.string.editor_mic_rationale_title)) },
-            text = { Text(stringResource(R.string.editor_mic_rationale_message)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    showMicRationale = false
-                    micPermission.launch(Manifest.permission.RECORD_AUDIO)
-                }) { Text(stringResource(R.string.editor_mic_grant)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showMicRationale = false }) { Text(stringResource(R.string.action_cancel)) }
+        MicRationaleDialog(
+            onDismiss = { showMicRationale = false },
+            onRequest = {
+                showMicRationale = false
+                micPermission.launch(Manifest.permission.RECORD_AUDIO)
             },
         )
     }
-
-    // Dauerhaft abgelehnt: in die App-Einstellungen leiten (dort lässt sich das Recht aktivieren).
-    if (showMicBlocked) {
-        AlertDialog(
-            onDismissRequest = { showMicBlocked = false },
-            title = { Text(stringResource(R.string.editor_mic_rationale_title)) },
-            text = { Text(stringResource(R.string.editor_mic_blocked)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    showMicBlocked = false
-                    context.startActivity(
-                        Intent(
-                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.fromParts("package", context.packageName, null),
-                        )
-                    )
-                }) { Text(stringResource(R.string.editor_mic_open_settings)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showMicBlocked = false }) { Text(stringResource(R.string.action_cancel)) }
-            },
-        )
-    }
+    if (showMicBlocked) MicBlockedDialog(onDismiss = { showMicBlocked = false })
 
     // Beim Verlassen (Back, History, Wisch-Navigation). Den Schliess-Save samt
     // destroy() der WebView erledigt `onClose` der WebView selbst (AndroidView-
@@ -768,6 +613,10 @@ private fun resolveEditorMsg(context: Context, msg: EditorMsg): String = when (m
         R.string.editor_msg_locked,
         msg.lockedBy ?: context.getString(R.string.editor_lock_default),
     )
+    is EditorMsg.Rejected -> context.getString(
+        R.string.editor_msg_rejected,
+        saveRejectionText(context.resources, msg.code),
+    )
     is EditorMsg.EditorError -> context.getString(R.string.editor_msg_error, msg.detail)
     is EditorMsg.RecordFailed -> msg.detail?.takeIf { it.isNotBlank() }
         ?.let { context.getString(R.string.editor_msg_record_failed, it) }
@@ -803,35 +652,6 @@ private fun EditorLoadingOverlay(visible: Boolean) {
 }
 
 /**
- * Eine beschriftete, scrollbare Fassung im Konflikt-Vergleich. Höhe gedeckelt,
- * damit der Dialog auch bei langem Text handhabbar bleibt.
- */
-@Composable
-private fun ConflictVersionBlock(label: String, text: String) {
-    Column(Modifier.fillMaxWidth()) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.primary,
-        )
-        Spacer(Modifier.height(4.dp))
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(max = 140.dp)
-                .border(
-                    BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    RoundedCornerShape(8.dp),
-                )
-                .verticalScroll(rememberScrollState())
-                .padding(10.dp),
-        ) {
-            Text(text, style = MaterialTheme.typography.bodySmall)
-        }
-    }
-}
-
-/**
  * Kurzer, spürbarer Vibrations-Tick beim Diktat-Start/-Stop. Respektiert fehlende
  * Hardware (kein Motor → no-op); die System-Haptik-Einstellung greift weiterhin.
  */
@@ -844,220 +664,4 @@ private fun vibrateTick(context: Context) {
     }
     if (!vibrator.hasVibrator()) return
     vibrator.vibrate(VibrationEffect.createOneShot(40, VibrationEffect.DEFAULT_AMPLITUDE))
-}
-
-/**
- * Bodennahe Statusleiste während des Diktats. Beim Aufnehmen zeigt sie eine
- * lebendige Pegel-Anzeige (reagiert auf [level]) und „Höre zu …"; während der
- * Transkription einen Spinner. Tippen beendet die Aufnahme. Gleitet sanft ein
- * und aus, sobald sich der Zustand ändert.
- */
-@Composable
-private fun DictationStatusBar(
-    recording: Boolean,
-    transcribing: Boolean,
-    level: Float,
-    onStop: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    AnimatedVisibility(
-        visible = recording || transcribing,
-        enter = fadeIn() + slideInVertically { it / 2 },
-        exit = fadeOut() + slideOutVertically { it / 2 },
-        modifier = modifier,
-    ) {
-        Surface(
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.secondaryContainer,
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            tonalElevation = 3.dp,
-            shadowElevation = 6.dp,
-            // Als Live-Region zusammengefasst: TalkBack sagt „Höre zu …" bzw.
-            // „Transkribiere …" an, sobald der Streifen erscheint. Beim Aufnehmen
-            // ist er antippbar zum Beenden (wie der FAB) – mit Aktionslabel & Rolle.
-            modifier = Modifier
-                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
-                .then(
-                    if (recording) {
-                        Modifier.clickable(
-                            onClickLabel = stringResource(R.string.editor_stop),
-                            role = Role.Button,
-                            onClick = onStop,
-                        )
-                    } else {
-                        Modifier
-                    }
-                ),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
-            ) {
-                if (transcribing) {
-                    CircularProgressIndicator(
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(20.dp),
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    )
-                    Text(
-                        stringResource(R.string.editor_transcribing),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                } else {
-                    LevelEqualizer(
-                        level = level,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    )
-                    Column {
-                        Text(
-                            stringResource(R.string.editor_listening),
-                            style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            stringResource(R.string.editor_listening_hint),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.7f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-/**
- * Fünf-Balken-Equalizer, der auf den Mikrofon-Pegel reagiert. Eine endlose
- * Wellen-Phase moduliert die Balken zeitversetzt, damit die Anzeige auch bei
- * konstantem Pegel „atmet"; ein Pegel-Boden hält sie bei Stille lebendig.
- */
-@Composable
-private fun LevelEqualizer(level: Float, color: Color) {
-    val transition = rememberInfiniteTransition(label = "eq")
-    val phase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * Math.PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "phase",
-    )
-    val bars = 5
-    val maxHeight = 22.dp
-    val barWidth = 4.dp
-    val amplitude = max(level, 0.10f) // Boden, damit es bei Stille leicht pulst.
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.height(maxHeight),
-    ) {
-        repeat(bars) { i ->
-            val wave = (sin(phase + i * 0.9f) * 0.5f + 0.5f) // 0..1
-            val fraction = (0.18f + 0.82f * amplitude * wave).coerceIn(0.12f, 1f)
-            Box(
-                Modifier
-                    .width(barWidth)
-                    .height(maxHeight * fraction)
-                    .clip(CircleShape)
-                    .background(color),
-            )
-        }
-    }
-}
-
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-private fun EditorWebView(
-    bundleDir: java.io.File,
-    // Konkreter Typ (nicht Any): nur so erkennt Lint die @JavascriptInterface-
-    // Methoden der Bridge (sonst JavascriptInterface-Error beim addJavascriptInterface).
-    bridge: EditorBridge,
-    darkTheme: Boolean,
-    onWebViewCreated: (WebView) -> Unit,
-    /** Renderer-Prozess weg; die WebView ist tot und muss ersetzt werden. */
-    onRendererGone: (WebView) -> Unit,
-    /** WebView verlässt die Komposition (lebend): Schliess-Save + destroy(). */
-    onClose: (WebView) -> Unit,
-) {
-    val context = LocalContext.current
-    // Diese WebView hat ihren Renderer verloren → beim Abräumen kein Save-Versuch
-    // mehr (JS läuft nicht mehr), nur destroy().
-    val rendererGone = remember { booleanArrayOf(false) }
-    AndroidView(
-        modifier = Modifier.fillMaxSize(),
-        onRelease = { wv ->
-            if (rendererGone[0]) wv.destroy() else onClose(wv)
-        },
-        factory = {
-            // Asset-Loader: Bundle-Verzeichnis an Origin-Root mappen, damit relative
-            // Imports (./js/…) und /icons.svg same-origin auflösen.
-            val assetLoader = WebViewAssetLoader.Builder()
-                .addPathHandler("/", WebViewAssetLoader.InternalStoragePathHandler(context, bundleDir))
-                .build()
-
-            WebView(context).apply {
-                // WebView-Hintergrund passend zum Theme, damit beim Laden kein
-                // weisser Blitz vor dem CSS-Inject aufscheint (Navy = Dark-BG).
-                setBackgroundColor(if (darkTheme) 0xFF1A1F3A.toInt() else 0xFFFAF7F2.toInt())
-                // Gescrollt wird ausschliesslich der Editor-Container im Dokument
-                // (`.focus-editor__content`); das Dokument selbst ist auf
-                // Viewport-Höhe fixiert. Der Overscroll-Effekt der WebView kann
-                // hier also nur noch als Glow/Stretch am Rand aufblitzen, wenn der
-                // Typewriter-Scroll gegen den Anschlag fährt — abschalten.
-                overScrollMode = WebView.OVER_SCROLL_NEVER
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                webViewClient = object : WebViewClient() {
-                    override fun shouldInterceptRequest(
-                        view: WebView, request: WebResourceRequest,
-                    ): WebResourceResponse? = assetLoader.shouldInterceptRequest(request.url)
-
-                    // Navigation ausserhalb des App-Origins unterbinden. Die SWHost-Bridge
-                    // (loadPage/savePage) bleibt sonst für jede Seite verfügbar, zu der die
-                    // WebView navigiert — nur der eigene appassets-Origin (Bundle/host.html)
-                    // darf sie steuern. Echte http(s)-Links im Inhalt gehen in den
-                    // System-Browser statt in der App-WebView zu öffnen.
-                    override fun shouldOverrideUrlLoading(
-                        view: WebView, request: WebResourceRequest,
-                    ): Boolean {
-                        val url = request.url
-                        if (url.scheme == "https" && url.host == APP_ORIGIN_HOST) return false
-                        if (url.scheme == "https" || url.scheme == "http") {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(Intent.ACTION_VIEW, url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                )
-                            }
-                        }
-                        return true // alles Übrige blockieren
-                    }
-
-                    // Renderer abgestürzt bzw. vom System beendet (Speicherdruck): ohne
-                    // diesen Override beendet Android die ganze App. `true` = wir räumen
-                    // auf — die tote WebView wird nicht mehr angefasst, der Screen baut
-                    // über `key()` eine neue auf (siehe onRendererGone).
-                    override fun onRenderProcessGone(
-                        view: WebView, detail: RenderProcessGoneDetail,
-                    ): Boolean {
-                        if (!rendererGone[0]) {
-                            rendererGone[0] = true
-                            onRendererGone(view)
-                        }
-                        return true
-                    }
-                }
-                // Bridge injizieren (Name muss zu host.html passen: SWHost).
-                addJavascriptInterface(bridge, "SWHost")
-                onWebViewCreated(this)
-                loadUrl("$APP_ORIGIN/host.html")
-            }
-        },
-    )
 }

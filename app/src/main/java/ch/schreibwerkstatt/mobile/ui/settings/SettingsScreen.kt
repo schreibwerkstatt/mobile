@@ -33,6 +33,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,8 +50,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import ch.schreibwerkstatt.mobile.BuildConfig
 import ch.schreibwerkstatt.mobile.R
+import ch.schreibwerkstatt.mobile.data.db.RejectedWrite
 import ch.schreibwerkstatt.mobile.data.prefs.ThemeMode
 import ch.schreibwerkstatt.mobile.locator
+import ch.schreibwerkstatt.mobile.ui.components.saveRejectionText
 import ch.schreibwerkstatt.mobile.update.UpdateState
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -64,6 +67,7 @@ fun SettingsScreen(
     val state by vm.state.collectAsStateWithLifecycle()
     val online by context.locator.syncCoordinator.online.collectAsStateWithLifecycle()
     val pendingCount by context.locator.syncCoordinator.pendingCount.collectAsStateWithLifecycle()
+    val rejected by context.locator.syncCoordinator.rejected.collectAsStateWithLifecycle()
     val syncing by context.locator.syncCoordinator.syncing.collectAsStateWithLifecycle()
 
     var showSignOutDialog by remember { mutableStateOf(false) }
@@ -148,7 +152,8 @@ fun SettingsScreen(
                 },
                 supportingContent = {
                     Text(
-                        if (pendingCount == 0) stringResource(R.string.settings_sync_all_synced)
+                        if (pendingCount == 0 && rejected.isEmpty()) stringResource(R.string.settings_sync_all_synced)
+                        else if (pendingCount == 0) pluralStringResource(R.plurals.settings_rejected, rejected.size, rejected.size)
                         else pluralStringResource(R.plurals.settings_sync_pending, pendingCount, pendingCount)
                     )
                 },
@@ -165,6 +170,7 @@ fun SettingsScreen(
                     }
                 },
             )
+            if (rejected.isNotEmpty()) RejectedWrites(rejected, onRetry = vm::retryRejected, onDiscard = vm::discardRejected)
             ListItem(
                 headlineContent = { Text(stringResource(R.string.settings_background_sync)) },
                 supportingContent = { Text(stringResource(R.string.settings_background_sync_hint)) },
@@ -286,6 +292,53 @@ fun SettingsScreen(
                         Text(stringResource(R.string.action_cancel))
                     }
                 }
+            },
+        )
+    }
+}
+
+/** Vom Server abgelehnte Änderungen: Grund je Abschnitt, erneut senden oder aufgeben. */
+@Composable
+private fun RejectedWrites(
+    writes: List<RejectedWrite>,
+    onRetry: (Long) -> Unit,
+    onDiscard: (Long) -> Unit,
+) {
+    val resources = LocalContext.current.resources
+    var confirming by remember { mutableStateOf<Long?>(null) }
+    writes.forEach { w ->
+        ListItem(
+            headlineContent = { Text(w.pageName ?: stringResource(R.string.editor_page_fallback_title)) },
+            supportingContent = {
+                Column {
+                    Text(saveRejectionText(resources, w.note))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { onRetry(w.localId) }) {
+                            Text(stringResource(R.string.settings_rejected_retry))
+                        }
+                        TextButton(
+                            onClick = { confirming = w.localId },
+                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        ) { Text(stringResource(R.string.settings_rejected_discard)) }
+                    }
+                }
+            },
+            colors = ListItemDefaults.colors(supportingColor = MaterialTheme.colorScheme.error),
+        )
+    }
+    confirming?.let { localId ->
+        AlertDialog(
+            onDismissRequest = { confirming = null },
+            title = { Text(stringResource(R.string.settings_rejected_discard_title)) },
+            text = { Text(stringResource(R.string.settings_rejected_discard_text)) },
+            confirmButton = {
+                TextButton(
+                    onClick = { confirming = null; onDiscard(localId) },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) { Text(stringResource(R.string.settings_rejected_discard)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirming = null }) { Text(stringResource(R.string.action_cancel)) }
             },
         )
     }

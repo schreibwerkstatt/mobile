@@ -4,6 +4,8 @@ import android.content.res.Resources
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
 import ch.schreibwerkstatt.mobile.R
+import ch.schreibwerkstatt.mobile.audio.SttError
+import ch.schreibwerkstatt.mobile.audio.SttException
 import ch.schreibwerkstatt.mobile.data.net.ApiException
 import kotlinx.serialization.SerializationException
 import retrofit2.HttpException
@@ -24,6 +26,8 @@ sealed interface UiError {
     data object ReadOnly : UiError
     data object BadResponse : UiError
     data class Server(val code: Int) : UiError
+    /** Transkription eines Diktats gescheitert. */
+    data class Dictation(val reason: SttError) : UiError
     /** Unbekannter Fehler; [detail] nur als technischer Zusatz (Klassenname, wenn keine Message). */
     data class Unknown(val detail: String) : UiError
 }
@@ -36,6 +40,7 @@ fun Throwable.toUiError(): UiError = when (this) {
         "SHUTTING_DOWN" -> UiError.Offline
         else -> httpError(status)
     }
+    is SttException -> reason?.let { UiError.Dictation(it) } ?: httpError(status)
     is HttpException -> httpError(code())
     is IOException -> UiError.Offline
     is SerializationException -> UiError.BadResponse
@@ -59,7 +64,25 @@ fun UiError.message(res: Resources): String = when (this) {
     UiError.ReadOnly -> res.getString(R.string.error_read_only)
     UiError.BadResponse -> res.getString(R.string.error_bad_response)
     is UiError.Server -> res.getString(R.string.error_server, code)
+    is UiError.Dictation -> res.getString(
+        when (reason) {
+            SttError.DISABLED -> R.string.stt_error_disabled
+            SttError.AUDIO_TOO_LARGE -> R.string.stt_error_too_large
+            SttError.UNSUPPORTED_AUDIO -> R.string.stt_error_unsupported
+            SttError.TIMEOUT -> R.string.stt_error_timeout
+            SttError.UPSTREAM -> R.string.stt_error_upstream
+            SttError.NO_ACCESS -> R.string.stt_error_no_access
+        }
+    )
     is UiError.Unknown -> res.getString(R.string.error_unknown, detail)
+}
+
+/** Warum der Server eine Abschnitts-Änderung dauerhaft ablehnt, als Satz. */
+fun saveRejectionText(res: Resources, code: String?): String = when (code) {
+    "INSUFFICIENT_ROLE" -> res.getString(R.string.error_read_only)
+    "NO_BOOK_ACCESS", "HTTP 403" -> res.getString(R.string.error_unauthorized)
+    "PAGE_NOT_FOUND", "NOT_FOUND", "HTTP 404", "HTTP 410" -> res.getString(R.string.error_not_found)
+    else -> res.getString(R.string.error_rejected, code ?: "?")
 }
 
 @Composable

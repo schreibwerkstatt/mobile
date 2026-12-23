@@ -169,6 +169,11 @@
     <string name="history_source_chat">Chat</string>
     <string name="history_source_lektorat">Editing</string>
     <string name="history_source_import">Import</string>
+    <string name="history_source_book">Book editor</string>
+    <string name="history_source_review">Review</string>
+    <string name="history_source_split">Split</string>
+    <string name="history_source_merge">Merged</string>
+    <string name="history_source_offline">Offline</string>
     <string name="history_source_conflict">Conflict</string>
     <string name="history_source_restore">Restored</string>
     <string name="history_source_sync">Synchronisation</string>
@@ -318,4 +323,26 @@
     <string name="error_bad_response">Unexpected response from the server.</string>
     <string name="error_server">Server error (HTTP %1$d).</string>
     <string name="error_unknown">Unexpected error (%1$s).</string>
+    <string name="error_rejected">Rejected by the server (%1$s).</string>
+    <!-- Diktat -->
+    <string name="stt_error_disabled">Dictation is disabled on the server.</string>
+    <string name="stt_error_too_large">Audio segment too large (max. 5 MB).</string>
+    <string name="stt_error_unsupported">Audio format not supported.</string>
+    <string name="stt_error_timeout">Transcription took too long.</string>
+    <string name="stt_error_upstream">The speech service is not reachable.</string>
+    <string name="stt_error_no_access">No access to this book.</string>
+    <!-- Vom Server dauerhaft abgelehnte Änderungen -->
+    <string name="editor_msg_rejected">Not saved on the server: %1$s Your text stays on this device.</string>
+    <plurals name="sync_rejected">
+        <item quantity="one">%d change rejected by the server – see Settings</item>
+        <item quantity="other">%d changes rejected by the server – see Settings</item>
+    </plurals>
+    <plurals name="settings_rejected">
+        <item quantity="one">%d change rejected by the server</item>
+        <item quantity="other">%d changes rejected by the server</item>
+    </plurals>
+    <string name="settings_rejected_retry">Send again</string>
+    <string name="settings_rejected_discard">Discard</string>
+    <string name="settings_rejected_discard_title">Discard change?</string>
+    <string name="settings_rejected_discard_text">The section will go back to the last version from the server. Your rejected change will be lost.</string>
 </resources>

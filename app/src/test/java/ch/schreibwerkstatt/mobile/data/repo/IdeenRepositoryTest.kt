@@ -85,7 +85,8 @@ class IdeenRepositoryTest {
         assertEquals(bookId, post.body["book_id"]!!.jsonPrimitive.long)
         assertFalse("Buch-Idee schickt keinen Anker", "page_id" in post.body || "chapter_id" in post.body)
         assertTrue(queue().isEmpty())
-        assertEquals(0, queuedCalls)
+        // Vor dem Versuch geplant: überlebt einen Prozess-Tod während des Sendens.
+        assertEquals(1, queuedCalls)
     }
 
     @Test fun `offline create is queued and later flushed with the same key`() = runTest {

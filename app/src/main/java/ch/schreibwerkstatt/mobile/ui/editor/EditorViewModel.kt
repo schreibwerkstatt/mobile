@@ -7,11 +7,13 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import ch.schreibwerkstatt.mobile.ServiceLocator
 import ch.schreibwerkstatt.mobile.audio.DictationController
+import ch.schreibwerkstatt.mobile.audio.SilenceDetector
 import ch.schreibwerkstatt.mobile.bundle.BundleManager
 import ch.schreibwerkstatt.mobile.bundle.EditorApiUnsupportedException
 import ch.schreibwerkstatt.mobile.data.net.NetworkClient
 import ch.schreibwerkstatt.mobile.data.prefs.SettingsStore
 import ch.schreibwerkstatt.mobile.data.repo.ContentRepository
+import ch.schreibwerkstatt.mobile.data.resultOf
 import ch.schreibwerkstatt.mobile.editor.EditorBridge
 import ch.schreibwerkstatt.mobile.editor.EditorEvent
 import ch.schreibwerkstatt.mobile.editor.SpellcheckClient
@@ -19,7 +21,6 @@ import ch.schreibwerkstatt.mobile.editor.WritingTimeTracker
 import ch.schreibwerkstatt.mobile.ui.components.UiError
 import ch.schreibwerkstatt.mobile.ui.components.toUiError
 import ch.schreibwerkstatt.mobile.ui.tree.orderedPages
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -29,7 +30,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 /** Grund für einen fehlgeschlagenen Bundle-Load — Text erst in [EditorScreen] aufgelöst. */
@@ -67,6 +67,8 @@ sealed interface EditorMsg {
     data class Conflict(val editorName: String?) : EditorMsg
     /** Seite fremd gesperrt; [lockedBy] = E-Mail (null → „Lektorat"). */
     data class Locked(val lockedBy: String?) : EditorMsg
+    /** Änderung vom Server dauerhaft abgelehnt ([code] = `error_code`); liegt nur lokal. */
+    data class Rejected(val code: String) : EditorMsg
     data class EditorError(val detail: String) : EditorMsg
     /** Aufnahme liess sich nicht starten; [detail] null/leer → Text ohne Zusatz. */
     data class RecordFailed(val detail: String?) : EditorMsg
@@ -141,6 +143,8 @@ class EditorViewModel(
     /** Zuletzt gesehener Konflikt – damit der Topbar-Hinweis den Dialog wieder öffnen kann. */
     private var lastConflict: EditorEvent.Conflict? = null
 
+    private val silence = SilenceDetector(speechAmplitude = 1_500, maxSegmentMs = 120_000L)
+
     /** Läuft, solange ein Diktat-Segment auf eine Sprechpause überwacht wird. */
     private var monitorJob: Job? = null
 
@@ -173,14 +177,6 @@ class EditorViewModel(
     /** Scope für UI-gebundene Bridge-Calls (Laden). */
     val bridgeScope: CoroutineScope get() = viewModelScope
 
-    /**
-     * Wird vom letzten Save (Schliessen/Navigieren) bewaffnet und von der Bridge
-     * freigegeben, sobald der Editor den Save übergeben hat. Erlaubt dem Close-Pfad,
-     * vor dem WebView-`destroy()` kurz auf die Übergabe zu warten (siehe [saveBeforeClose]).
-     */
-    @Volatile
-    private var saveHandoff: CompletableDeferred<Unit>? = null
-
     /** Bridge der aktuellen WebView (für den Sync-Pull in [runWhileVisible]). */
     @Volatile private var bridge: EditorBridge? = null
 
@@ -207,7 +203,7 @@ class EditorViewModel(
             val base = settings.serverBaseUrlOnce() ?: return@launch
             // Server-Features prüfen: Mic-Button nur bei stt.enabled, Rechtschreib-
             // prüfung nur, wenn der Server den LanguageTool-Proxy anbietet.
-            runCatching { network.config(base).config() }.onSuccess { cfg ->
+            resultOf { network.config(base).config() }.onSuccess { cfg ->
                 serverSpellcheck = cfg.languagetool?.enabled == true
                 _state.update { st -> st.copy(
                     sttEnabled = cfg.stt?.enabled == true,
@@ -386,8 +382,6 @@ class EditorViewModel(
             bookId = bookId,
             evalJs = evalJs,
             onEvent = ::onEditorEvent,
-            // Übergabe-Signal (Binder-Thread): gibt einen wartenden Close-Save frei.
-            onSaveStarted = { saveHandoff?.complete(Unit) },
             // Tipp-Aktivität (Binder-Thread) → Idle-Uhr des Schreibzeit-Trackers zurücksetzen.
             onActivity = { writingTime.notifyActivity() },
             darkTheme = darkTheme,
@@ -395,21 +389,6 @@ class EditorViewModel(
             spellcheckStrings = spellcheckStrings,
             uiLanguage = uiLanguage,
         ).also { bridge = it }
-
-    /**
-     * Finalen Save vor dem Schliessen/Navigieren anstossen und nur kurz warten, bis
-     * der Editor ihn an die Bridge übergeben hat (danach läuft Persist/Flush im
-     * [appScope] eigenständig weiter und überlebt das WebView-`destroy()`). Wartet
-     * NICHT auf den Netzwerk-Flush — die Übergabe genügt, damit nichts verloren geht.
-     * Bei nichts zu speichern (kein Bridge-Save) greift der [SAVE_HANDOFF_TIMEOUT_MS].
-     */
-    suspend fun saveBeforeClose(evalJs: (String) -> Unit) {
-        val signal = CompletableDeferred<Unit>()
-        saveHandoff = signal
-        evalJs("window.__sw && window.__sw.save();")
-        withTimeoutOrNull(SAVE_HANDOFF_TIMEOUT_MS) { signal.await() }
-        saveHandoff = null
-    }
 
     private fun onEditorEvent(event: EditorEvent) {
         when (event) {
@@ -433,6 +412,7 @@ class EditorViewModel(
                 loadConflictPreviews()
             }
             is EditorEvent.Locked -> _state.update { st -> st.copy(message = EditorMsg.Locked(event.lockedByEmail)) }
+            is EditorEvent.Rejected -> _state.update { st -> st.copy(message = EditorMsg.Rejected(event.code)) }
             // Vor `onReady` kann nur der Boot gescheitert sein → nativer Fehlerzustand
             // mit „Erneut versuchen" statt einer flüchtigen Snackbar.
             is EditorEvent.Error -> _state.update { st ->
@@ -474,35 +454,16 @@ class EditorViewModel(
         }
     }
 
-    /**
-     * Pollt die Amplitude und beendet das Segment, sobald nach erkannter Sprache
-     * eine Pause von [SILENCE_HANGOVER_MS] vorliegt oder [MAX_SEGMENT_MS]
-     * erreicht ist. Wird der Job (manueller Stopp) gecancelt, bricht [delay] ab.
-     */
+    /** Beendet das Segment nach einer Sprechpause bzw. an der Maximaldauer selbst. */
     private suspend fun monitorSilence() {
-        var spoke = false
-        var silentMs = 0L
-        var elapsedMs = 0L
-        while (dictation.isRecording) {
-            delay(POLL_MS)
-            elapsedMs += POLL_MS
-            val amplitude = dictation.currentAmplitude()
-            // Live-Pegel für die UI normalisieren (0..1). Geglättet, damit die
-            // Anzeige nicht flackert: neuer Wert zieht den alten anteilig nach.
-            val target = (amplitude / LEVEL_FULL_SCALE).coerceIn(0f, 1f)
-            _state.update { it.copy(level = it.level + (target - it.level) * LEVEL_SMOOTHING) }
-            if (amplitude >= SPEECH_AMPLITUDE) {
-                spoke = true
-                silentMs = 0L
-            } else {
-                silentMs += POLL_MS
-            }
-            val pauseAfterSpeech = spoke && silentMs >= SILENCE_HANGOVER_MS
-            if (pauseAfterSpeech || elapsedMs >= MAX_SEGMENT_MS) {
-                monitorJob = null
-                transcribeCurrentSegment()
-                return
-            }
+        val ended = silence.awaitSegmentEnd(
+            isRecording = { dictation.isRecording },
+            amplitude = dictation::currentAmplitude,
+            onLevel = { level -> _state.update { it.copy(level = level) } },
+        )
+        if (ended) {
+            monitorJob = null
+            transcribeCurrentSegment()
         }
     }
 
@@ -644,26 +605,6 @@ class EditorViewModel(
 
         /** Schreibzeit-Heartbeat-Intervall (vordergrund-gated). */
         private const val WRITING_TIME_INTERVAL_MS = 15_000L
-
-        /**
-         * Obergrenze, wie lange der Close-Pfad auf die Save-Übergabe an die Bridge
-         * wartet. Nur die (schnelle) JS→native-Übergabe, kein Netzwerk-Flush.
-         */
-        private const val SAVE_HANDOFF_TIMEOUT_MS = 2_000L
-
-        // ── VAD-Parameter (Stille-Erkennung) ──
-        /** Poll-Intervall der Amplitude. */
-        private const val POLL_MS = 150L
-        /** Ab dieser Spitzenamplitude (0..32767) gilt das Segment als „Sprache". */
-        private const val SPEECH_AMPLITUDE = 1_500
-        /** Stille-Dauer nach Sprache, die ein Segment automatisch beendet. */
-        private const val SILENCE_HANGOVER_MS = 2_000L
-        /** Amplitude (0..32767), die in der Pegel-Anzeige als Vollausschlag gilt. */
-        private const val LEVEL_FULL_SCALE = 12_000f
-        /** Glättungsfaktor (0..1) der Pegel-Anzeige; höher = reaktiver. */
-        private const val LEVEL_SMOOTHING = 0.4f
-        /** Harte Obergrenze pro Segment (Schutz vor dem 5-MB-Server-Limit). */
-        private const val MAX_SEGMENT_MS = 120_000L
 
         fun factory(locator: ServiceLocator, bookId: Long, pageId: Long): ViewModelProvider.Factory =
             viewModelFactory {

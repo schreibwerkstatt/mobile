@@ -64,6 +64,7 @@ import ch.schreibwerkstatt.mobile.data.net.dto.IdeeDto
 import ch.schreibwerkstatt.mobile.data.repo.CreateIdeaResult
 import ch.schreibwerkstatt.mobile.data.repo.IdeenRepository
 import ch.schreibwerkstatt.mobile.locator
+import ch.schreibwerkstatt.mobile.ui.components.message
 
 /**
  * „Idee festhalten": ein Textfeld mit Fokus und Tastatur sofort offen, Buch
@@ -117,7 +118,7 @@ fun IdeeCaptureScreen(
     }
     val dictErrTpl = stringResource(R.string.ideen_dictate_error)
     LaunchedEffect(state.message) {
-        state.message?.let { snackbar.showSnackbar(dictErrTpl.format(it)); vm.consumeMessage() }
+        state.message?.let { snackbar.showSnackbar(dictErrTpl.format(it.message(context.resources))); vm.consumeMessage() }
     }
 
     val micDenied = stringResource(R.string.ideen_mic_denied)

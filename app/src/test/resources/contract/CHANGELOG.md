@@ -2,6 +2,71 @@
 
 Neueste oben. Je Abschnitt: was sich geändert hat, und was ein Client tun **muss** (Bruch, Frist) bzw. tun **darf** (neues Feld, neuer Weg). Regeln: [README.md](README.md).
 
+## api 14 · editorApi 1
+
+Ideen, additiv plus eine Klarstellung der Reihenfolge:
+
+- **`Idee` trägt `anchored_at`:** seit wann die Idee an ihrem aktuellen Ort hängt — beim Anlegen gesetzt, bei jedem Anker-Wechsel (`PATCH /ideen/{id}` mit `page_id`/`chapter_id`, auch zum Buch) neu. Bestehende Ideen tragen ihr Anlegedatum. Die Web-App misst daran «Abschnitt seit der Idee stark umgeschrieben».
+- **`PATCH /ideen/{id}`: ein Anker-Wechsel setzt `sort_order` auf 0** — wie bisher schon ein Stufenwechsel. Die Idee steht damit oben in ihrer neuen Board-Zelle, statt die Rangzahl ihrer alten Zelle mitzunehmen. Gleicher Anker bleibt ohne Wirkung.
+
+**Clients dürfen:** `anchored_at` lesen und anzeigen; ignorieren bleibt korrekt. Wer `sort_order` nach einem Umzug selbst neu nummeriert (`PUT /ideen/order`), muss nichts ändern.
+
+## api 13 · editorApi 1
+
+Abschnitts-Revisionen, nur additiv:
+
+- **`GET /content/pages/{id}/revisions`:** `source` kann neu `merge` sein: Die Web-App hat den folgenden Abschnitt in diesen aufgehen lassen («Mit nächstem Abschnitt zusammenführen» im Kapitelbaum). `summary` ist dann `merge from #<id>` (der aufgegangene Abschnitt, jetzt im Papierkorb); davor steht eine Revision mit `summary` `before merge`, sofern sich der Stand von der jüngsten Revision unterscheidet (sonst ist diese der Stand davor). Die Route dafür (`POST /content/pages/{id}/merge-next`) ist kein Vertrag.
+
+**Clients dürfen:** `merge` beschriften (Web-App: «Zusammengeführt»); unbekannte Werte weiter roh anzeigen.
+
+## api 12 · editorApi 1
+
+Ideen, nur additiv:
+
+- **`Idee` trägt `sources`** (Liste von `IdeeSource { kind, ref, created_at }`, älteste zuerst): woher die Idee stammt — ein Chat-Vorschlag (`chat_page`, `chat_book`, `chat_research`, `chat_plot`, `chat_ideen`) oder ein festgehaltener Analyse-Befund (`chapter_review`, `book_review`, `continuity`, `redundancy`, `narrative_profile`). Leer = von Hand angelegt, so stehen auch alle bestehenden Ideen da. Mehrere Einträge trägt eine Idee, in die andere zusammengeführt wurden (deren Herkunft zieht mit). `ref` ist nur die Dubletten-Sperre und nicht zur Anzeige gedacht.
+- **`POST /ideen` liest `source: { kind, ref? }`** (optional). Mit `ref` legt dieselbe Person denselben Befund im Buch nur einmal an — auch wenn er inzwischen in einer zusammengeführten Idee steckt: die Antwort ist dann `200` mit der vorhandenen Idee und `duplicate: true`. Eine ungültige Herkunft verhindert nie das Anlegen: unbekanntes `kind` → Idee ohne Herkunft, `ref` über 200 Zeichen → ohne Schlüssel.
+
+**Clients dürfen:** die Herkunft im eigenen Board beschriften (`ideen.source.<kind>`, unbekannte Werte überspringen). Eine von Hand angelegte Idee schickt kein `source` — so bleibt alles wie bisher.
+
+## api 11 · editorApi 1
+
+Abschnitts-Revisionen, nur additiv:
+
+- **`POST /content/pages/{id}/revisions/{rev}/restore`:** Entspricht die Fassung schon dem gespeicherten Stand (gleich bis auf Block-IDs, Attribut-Reihenfolge und Whitespace), schreibt der Server nichts und antwortet `200` mit `unchanged: true`; `page` ist dann der unveränderte Stand (gleiches `updated_at`). Sonst fehlt das Feld, die Antwort bleibt wie bisher.
+
+**Clients dürfen:** bei `unchanged: true` «bereits aktueller Stand» melden statt «wiederhergestellt»; ohne Auswertung bleibt alles korrekt, der Abschnitt ist ja unverändert.
+
+## api 10 · editorApi 1
+
+Abschnitts-Revisionen, nur additiv:
+
+- **`GET /content/pages/{id}/revisions`:** `source` kann neu `offline` sein — ein Zwischenstand, den der Notebook-Editor der Web-App während einer langen Offline-Schreibsitzung alle 15 min lokal gesichert und beim Wiederverbinden nachgereicht hat. Er ist auf seinen Entstehungszeitpunkt datiert und steht darum zwischen älteren Revisionen. Die Beschreibung nennt dazu `review` (übernommener Änderungsvorschlag), den der Server schon lieferte.
+
+**Clients dürfen:** `offline` beschriften (Web-App: «Offline»); unbekannte Werte weiter roh anzeigen. Die Route, über die die Web-App nachreicht (`POST /content/pages/{id}/offline-revisions`), ist kein Vertrag.
+
+## api 9 · editorApi 1
+
+Synonyme, nur additiv:
+
+- **`POST /jobs/synonym` liest `wort_offset`** (optional, Zeichenposition des Worts in `satz`). Der Server markiert für die KI das gemeinte Vorkommen statt des ersten gleichen — «Er ist arm, sehr ⟦arm⟧.». Fehlt der Wert oder passt er nicht zum Satz, bleibt es beim ersten Vorkommen.
+- **`GET /openthesaurus/synonyms`:** Einträge tragen `gruppe` (Bedeutungsgruppe 0, 1, …; Einträge einer Gruppe stehen zusammen). Treffer über die Grundform tragen den Grundform-Hinweis jetzt immer, vor einer Stilangabe («Grundform: beugen · gehoben»), und eine Grundform, die erst ohne Umlaut passt, kommt zuletzt dran («fügte» → «fügen», nicht «fugen»). Bedeutungsgruppen, die das Suchwort gar nicht enthalten (unscharfer Treffer der API), und Wortbausteine mit «…» fallen weg. Ist OpenThesaurus nicht erreichbar, antwortet der Server `502 THESAURUS_UNAVAILABLE` statt einer leeren Liste. Mit `book_id` prüft die Route den Buchzugriff (mindestens `lektor`, sonst `403`).
+- **Bundle:** `createSynonymController` reicht `wortOffset` an `lookupAi` weiter, zeigt Thesaurus-Gruppen mit Trennlinie (`.synonym-group`) und blendet KI-Vorschläge aus, die der Thesaurus schon zeigt. Die Optionen und ihre Signaturen bleiben gleich.
+
+**Clients dürfen:** `wortOffset` aus `lookupAi` als `wort_offset` an `POST /jobs/synonym` weiterreichen (Feature-Check `clientContract.api >= 9`; ein älterer Server ignoriert das Feld) und `gruppe` an die Einträge mitgeben, die sie an den Controller zurückreichen. Ein `502` des Thesaurus wie jeden anderen Fehler behandeln: der Controller zeigt dann den Thesaurus-Fehler statt «Keine Treffer».
+
+## api 8 · editorApi 1
+
+Recherche-Board für Android, nur additiv:
+
+- **`GET /research?view=board` → `ResearchItem[]`:** die volle Item-Form wie in der Web-App — `body`, `pinned`, `archived`, `status`, `tags`, `links`, `has_image`, `has_doc`, `doc_name`. Nur mit `content:write`-Token (`device`); ein `capture`- oder Nur-Lese-Token bekommt `403 DEVICE_SCOPE_FORBIDDEN`. Ohne `view` bleibt die Antwort für jedes Token die reduzierte `ResearchClientItem`-Form.
+- **`GET /research?offset=n`:** seitenweises Laden in jeder Sortierung, für beide Formen. `limit` bleibt Default 50, Maximum 200. Weiterladen, bis eine Seite kürzer als `limit` ist. Archivierte kommen nur mit `archived=1`.
+- **`POST /research` liest `Idempotency-Key`** wie `POST /ideen` und `POST /content/pages`: derselbe Schlüssel liefert 24 h lang dasselbe Fundstück mit `Idempotent-Replayed: true`. Die Prüfung läuft vor der Dubletten-Prüfung — eine Wiederholung bekommt kein `409 DUPLICATE_URL` auf das eigene Fundstück.
+- **`ResearchItem`** nennt jetzt `status` (`offen | in_arbeit | eingearbeitet | verworfen`) und `links` (`target_kind`, `target_id`, `label`); der Server lieferte beides schon.
+- **`ResearchCreateRequest.allow_duplicate`** steht jetzt im Schema (gab es schon, siehe `docs/clients.md`).
+- **`POST /research/{id}/image`** und **`POST /research/{id}/scrape`** sind im Vertrag (`x-clients: android`), mit Fixtures für Erfolg, `400 IMAGE_INVALID` und `422 SCRAPE_EMPTY`; dazu ein Fixture für `409 DUPLICATE_URL`.
+
+**Clients dürfen:** das Board mit `view=board` laden und per `offset` vollständig nachladen, statt mit der reduzierten Form und 50 Treffern auszukommen. Feature-Check `clientContract.api >= 8`; ein älterer Server ignoriert `view` und `offset` und liefert die reduzierte erste Seite. Beim Anlegen einen `Idempotency-Key` je vorgemerkter Erfassung erzeugen und bei jeder Wiederholung mitschicken. Unbekannte `status`- und `target_kind`-Werte ignorieren.
+
 ## api 7 · editorApi 1
 
 Ideen (Pendenzen), nur additiv — vier bestehende Routen der Web-App neu im Vertrag, für Android:

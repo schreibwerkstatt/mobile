@@ -1,5 +1,7 @@
 package ch.schreibwerkstatt.mobile.audio
 
+import ch.schreibwerkstatt.mobile.ui.components.UiError
+import ch.schreibwerkstatt.mobile.ui.components.toUiError
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -29,20 +31,20 @@ class DictationSizeLimitTest {
         assertFalse(DictationController.segmentTooLarge(64_000)) // ~1 s bei 64 kbit/s
     }
 
-    @Test fun `oversized segment maps to the too-large message via server code`() {
-        // Der lokale Guard wirft "stt_audio_too_large"; der Server quittiert mit 413.
-        val expected = "Audiosegment zu gross (max 5 MB)."
-        assertEquals(expected, DictationController.sttErrorMessage(413, "stt_audio_too_large"))
-        assertEquals(expected, DictationController.sttErrorMessage(413, null))
+    @Test fun `oversized segment is recognised by code and by status`() {
+        assertEquals(SttError.AUDIO_TOO_LARGE, DictationController.sttError(413, "stt_audio_too_large"))
+        assertEquals(SttError.AUDIO_TOO_LARGE, DictationController.sttError(413, null))
     }
 
-    @Test fun `other error codes keep their own messages`() {
-        assertEquals("Diktat ist auf dem Server deaktiviert.", DictationController.sttErrorMessage(404, "stt_disabled"))
-        assertEquals("Audioformat nicht unterstützt.", DictationController.sttErrorMessage(415, "stt_unsupported_audio"))
-        assertEquals("STT-Dienst nicht erreichbar.", DictationController.sttErrorMessage(502, "stt_upstream"))
+    @Test fun `other error codes keep their own cause`() {
+        assertEquals(SttError.DISABLED, DictationController.sttError(404, "stt_disabled"))
+        assertEquals(SttError.UNSUPPORTED_AUDIO, DictationController.sttError(415, "stt_unsupported_audio"))
+        assertEquals(SttError.UPSTREAM, DictationController.sttError(502, "stt_upstream"))
     }
 
-    @Test fun `unknown error falls back to the http code`() {
-        assertEquals("Transkription fehlgeschlagen (HTTP 500).", DictationController.sttErrorMessage(500, null))
+    @Test fun `unknown error falls back to the http status`() {
+        assertEquals(null, DictationController.sttError(500, null))
+        assertEquals(UiError.Server(500), SttException(500, null).toUiError())
+        assertEquals(UiError.Dictation(SttError.TIMEOUT), SttException(408, SttError.TIMEOUT).toUiError())
     }
 }

@@ -4,10 +4,14 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import ch.schreibwerkstatt.mobile.data.db.AppDatabase
 import ch.schreibwerkstatt.mobile.data.db.PageEntity
+import ch.schreibwerkstatt.mobile.data.db.PendingIdeaChangeEntity
+import ch.schreibwerkstatt.mobile.data.db.PendingIdeaEntity
 import ch.schreibwerkstatt.mobile.data.db.PendingWriteEntity
+import ch.schreibwerkstatt.mobile.data.db.ResearchOutboxEntity
 import ch.schreibwerkstatt.mobile.data.net.dto.PageDto
 import ch.schreibwerkstatt.mobile.data.prefs.SettingsStore
 import androidx.room.withTransaction
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import retrofit2.Response
@@ -140,10 +144,114 @@ class ContentRepositorySaveTest {
 
         val res = repo.savePage(pageId, bookId, "<p>local</p>")
 
-        assertTrue(res is SaveResult.Queued)
+        assertEquals(SaveResult.Rejected("BAD_REQUEST"), res)
         db.pendingWriteDao().byStatus(PendingWriteEntity.STATUS_FAILED).single().let {
             assertEquals("BAD_REQUEST", it.note)
         }
+    }
+
+    @Test fun `429 and 408 stay pending like a server error`() = runTest {
+        for (status in listOf(408, 429)) {
+            api.savePageResponder = { FakeContentApi.error(status, "{}") }
+            assertEquals(SaveResult.Queued, repo.savePage(pageId, bookId, "<p>local $status</p>"))
+            assertEquals(PendingWriteEntity.STATUS_PENDING, db.pendingWriteDao().latestForPage(pageId)!!.status)
+        }
+    }
+
+    @Test fun `locked write is sent again by the next flush`() = runTest {
+        api.savePageResponder = { FakeContentApi.error(423, """{"error_code":"PAGE_LOCKED"}""") }
+        repo.savePage(pageId, bookId, "<p>local</p>")
+        assertEquals("gesperrt zählt als wartend", 1, repo.observePendingCount().first())
+
+        api.savePageResponder = { req -> Response.success(PageDto(id = pageId, name = "S", html = req.html, updated_at = "t1")) }
+        assertEquals(1, repo.flushPending().getOrThrow())
+
+        assertNull(db.pendingWriteDao().latestForPage(pageId))
+        assertFalse(db.pageDao().byId(pageId)!!.dirty)
+    }
+
+    @Test fun `rejected write waits for the user and is listed`() = runTest {
+        api.savePageResponder = { FakeContentApi.error(403, """{"error_code":"INSUFFICIENT_ROLE"}""") }
+        repo.savePage(pageId, bookId, "<p>local</p>")
+
+        val rejected = repo.observeRejected().first().single()
+        assertEquals("S", rejected.pageName)
+        assertEquals("INSUFFICIENT_ROLE", rejected.note)
+
+        api.savePageResponder = { req -> Response.success(PageDto(id = pageId, name = "S", html = req.html, updated_at = "t1")) }
+        assertEquals("nicht von selbst", 0, repo.flushPending().getOrThrow())
+        assertEquals("nur auf Wunsch", 1, repo.flushPending(retryRejected = true).getOrThrow())
+        assertTrue(repo.observeRejected().first().isEmpty())
+    }
+
+    @Test fun `discarding a rejected write restores its base`() = runTest {
+        db.pageDao().updateServerStamp(pageId, "t0", "<p>old</p>")
+        api.savePageResponder = { FakeContentApi.error(403, """{"error_code":"INSUFFICIENT_ROLE"}""") }
+        repo.savePage(pageId, bookId, "<p>local</p>")
+
+        repo.discardRejected(repo.observeRejected().first().single().localId)
+
+        db.pageDao().byId(pageId)!!.let {
+            assertEquals("<p>old</p>", it.html)
+            assertEquals("t0", it.updatedAt)
+            assertFalse(it.dirty)
+        }
+        assertNull(db.pendingWriteDao().latestForPage(pageId))
+    }
+
+    @Test fun `discarding a write for a deleted section drops it from the cache`() = runTest {
+        db.pageDao().updateServerStamp(pageId, "t0", "<p>old</p>")
+        api.savePageResponder = { FakeContentApi.error(404, """{"error_code":"PAGE_NOT_FOUND"}""") }
+        repo.savePage(pageId, bookId, "<p>local</p>")
+
+        repo.discardRejected(repo.observeRejected().first().single().localId)
+
+        assertNull(db.pageDao().byId(pageId))
+    }
+
+    @Test fun `a new save replaces every older row of the section`() = runTest {
+        api.savePageResponder = { FakeContentApi.error(409, """{"error_code":"PAGE_CONFLICT"}""") }
+        repo.savePage(pageId, bookId, "<p>1</p>")
+        repo.savePage(pageId, bookId, "<p>2</p>")
+
+        assertEquals("<p>2</p>", db.pendingWriteDao().byStatus(PendingWriteEntity.STATUS_CONFLICT).single().html)
+    }
+
+    @Test fun `pushing a replaced save reports Superseded and sends nothing`() = runTest {
+        var sent = 0
+        api.savePageResponder = { req -> sent++; Response.success(PageDto(id = pageId, html = req.html, updated_at = "t1")) }
+        val first = repo.queueSave(pageId, bookId, "<p>1</p>")
+        val second = repo.queueSave(pageId, bookId, "<p>2</p>")
+
+        assertEquals(SaveResult.Superseded, repo.pushSave(first))
+        assertTrue(repo.pushSave(second) is SaveResult.Saved)
+        assertEquals(1, sent)
+    }
+
+    @Test fun `merge that only changes formatting is still a merge`() = runTest {
+        api.savePageResponder = {
+            Response.success(PageDto(id = pageId, name = "S", html = "<p>local <em>wort</em></p>", updated_at = "t9", merged = true))
+        }
+
+        val res = repo.savePage(pageId, bookId, "<p>local wort</p>")
+
+        assertTrue((res as SaveResult.Saved).merged)
+        // Basis bleibt das Gesendete: der nächste Push mergt erneut, statt die Kursivschrift zu überschreiben.
+        assertEquals("t0", db.pageDao().byId(pageId)!!.updatedAt)
+    }
+
+    @Test fun `switching servers counts and clears every queue including images`() = runTest {
+        val image = java.io.File.createTempFile("outbox", null)
+        db.pendingWriteDao().insert(PendingWriteEntity(pageId = pageId, bookId = bookId, html = "", deviceId = "d", createdAt = 1))
+        db.pendingIdeaDao().insert(PendingIdeaEntity(bookId = bookId, content = "Idee", createdAt = 1))
+        db.pendingIdeaChangeDao().upsert(PendingIdeaChangeEntity(bookId = bookId, ideeId = 5, createdAt = 1))
+        db.researchOutboxDao().insert(ResearchOutboxEntity(bookId = bookId, payload = "{}", imagePath = image.path, createdAt = 1))
+
+        assertEquals(4, repo.unsyncedCount())
+        repo.clearLocalData()
+
+        assertEquals(0, repo.unsyncedCount())
+        assertFalse("Bildkopie gelöscht", image.exists())
     }
 
     @Test fun `pending write parked by 500 is retried and confirmed by flushPending`() = runTest {

@@ -11,8 +11,20 @@ sealed interface SaveResult {
      */
     data class Saved(val page: PageEntity, val merged: Boolean = false) : SaveResult
 
-    /** Kein Netz/Fehler: lokal gespeichert, Pending-Write liegt in der Queue. */
+    /** Kein Netz oder vorübergehender Serverfehler: lokal gespeichert, wird später erneut gesendet. */
     data object Queued : SaveResult
+
+    /**
+     * Der Write ist nicht mehr in der Queue: ein neuerer Save hat ihn ersetzt oder ein
+     * anderer Lauf hat ihn schon zugestellt. Nichts zu melden.
+     */
+    data object Superseded : SaveResult
+
+    /**
+     * Vom Server dauerhaft abgelehnt ([code] = `error_code` oder `HTTP …`). Lokal bleibt der
+     * Text erhalten; erneut gesendet wird nur auf Wunsch (Einstellungen, „Jetzt synchronisieren").
+     */
+    data class Rejected(val code: String) : SaveResult
 
     /** 409 — Server hat eine neuere Version. */
     data class Conflict(
@@ -20,7 +32,7 @@ sealed interface SaveResult {
         val serverEditorName: String?,
     ) : SaveResult
 
-    /** 423 — Seite durch Lektorat-Lock fremd gesperrt. */
+    /** 423 — Abschnitt durch Lektorat-Lock fremd gesperrt. */
     data class Locked(
         val lockedByEmail: String?,
         val expiresAt: String?,

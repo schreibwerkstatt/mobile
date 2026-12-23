@@ -5,7 +5,9 @@ import androidx.room.withTransaction
 import ch.schreibwerkstatt.mobile.data.db.IdeenCacheEntity
 import ch.schreibwerkstatt.mobile.data.db.PendingIdeaChangeEntity
 import ch.schreibwerkstatt.mobile.data.net.ApiJson
+import ch.schreibwerkstatt.mobile.data.net.isTransientStatus
 import ch.schreibwerkstatt.mobile.data.net.withApiErrors
+import ch.schreibwerkstatt.mobile.data.resultOf
 import kotlinx.coroutines.flow.combine
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.contentOrNull
@@ -38,7 +40,7 @@ import kotlin.coroutines.cancellation.CancellationException
  *   offline zeigt die Liste den letzten Stand plus das eigene Ungesendete.
  * - **Anlegen ist offline-fähig.** Jede neue Idee landet ZUERST in `pending_ideas`
  *   (übersteht App-Kill), dann wird sie sofort zu senden versucht. Ohne Netz bleibt
- *   sie liegen und [onQueued] plant den Nachversand (WorkManager, `CONNECTED`). Jeder
+ *   sie liegen; den Nachversand (WorkManager, `CONNECTED`) plant [onQueued] schon vorher. Jeder
  *   Versuch trägt denselben `Idempotency-Key` — eine verlorene Antwort legt beim
  *   Nachspielen nicht doppelt an (`lib/idempotency.js`).
  * - **Abgewiesen** (4xx ausser 401): einmal als Buch-Idee ohne Anker wiederholen (der
@@ -74,7 +76,7 @@ class IdeenRepository(
      * Board frisch laden und als Cache ablegen. Unter dem Sende-Mutex, damit eine
      * gleichzeitig bestätigte Anlage/Änderung nicht von einem älteren Abruf überschrieben wird.
      */
-    suspend fun refresh(bookId: Long): Result<IdeenBoardDto> = runCatching {
+    suspend fun refresh(bookId: Long): Result<IdeenBoardDto> = resultOf {
         flushMutex.withLock {
             val board = withApiErrors { net.ideen(baseUrl()).board(bookId) }
             cacheDao.upsert(IdeenCacheEntity(bookId, json.encodeToString(IdeenBoardDto.serializer(), board), now()))
@@ -94,9 +96,6 @@ class IdeenRepository(
 
     /** Vorgemerkte (und hängengebliebene) neue Ideen eines Buchs, neueste zuerst. */
     fun observePending(bookId: Long): Flow<List<PendingIdeaEntity>> = dao.observeForBook(bookId)
-
-    /** Alle noch nicht zum Server durchgedrungenen neuen Ideen (jeder Status). */
-    fun observePendingCount(): Flow<Int> = dao.observeCount()
 
     suspend fun hasPending(): Boolean = dao.count() > 0 || changeDao.pendingCount() > 0
 
@@ -128,14 +127,7 @@ class IdeenRepository(
                 createdAt = now(),
             )
         )
-        return when (val r = flushMutex.withLock { sendOne(localId) }) {
-            is SendOutcome.Sent -> CreateIdeaResult.Saved(r.idee)
-            is SendOutcome.Rejected -> CreateIdeaResult.Stuck(r.code)
-            SendOutcome.Transient, SendOutcome.Unauthorized, SendOutcome.Gone -> {
-                onQueued()
-                CreateIdeaResult.Queued
-            }
-        }
+        return sendIdeaNow(localId)
     }
 
     /**
@@ -174,13 +166,19 @@ class IdeenRepository(
             dao.setContent(localId, text)
         }
         dao.setStatus(localId, PendingIdeaEntity.STATUS_PENDING, null)
+        return sendIdeaNow(localId)
+    }
+
+    /**
+     * Nachversand planen, dann sofort versuchen — in dieser Reihenfolge: Stirbt der Prozess
+     * während des Versuchs, holt der Worker die Idee ab, ohne dass die App wieder aufgeht.
+     */
+    private suspend fun sendIdeaNow(localId: Long): CreateIdeaResult {
+        onQueued()
         return when (val r = flushMutex.withLock { sendOne(localId) }) {
             is SendOutcome.Sent -> CreateIdeaResult.Saved(r.idee)
             is SendOutcome.Rejected -> CreateIdeaResult.Stuck(r.code)
-            SendOutcome.Transient, SendOutcome.Unauthorized, SendOutcome.Gone -> {
-                onQueued()
-                CreateIdeaResult.Queued
-            }
+            SendOutcome.Transient, SendOutcome.Unauthorized, SendOutcome.Gone -> CreateIdeaResult.Queued
         }
     }
 
@@ -224,7 +222,7 @@ class IdeenRepository(
                     return SendOutcome.Sent(body)
                 }
                 code == 401 -> return SendOutcome.Unauthorized
-                isTransient(code) -> return SendOutcome.Transient
+                isTransientStatus(code) -> return SendOutcome.Transient
                 else -> {
                     val errorCode = errorCode(resp.errorBody()) ?: "HTTP $code"
                     val anchored = idea.pageId != null || idea.chapterId != null
@@ -275,16 +273,18 @@ class IdeenRepository(
     }
 
     suspend fun delete(bookId: Long, id: Long): ChangeResult {
-        val existing = changeDao.forIdee(id)
-        changeDao.upsert(
-            PendingIdeaChangeEntity(
-                localId = existing?.localId ?: 0,
-                bookId = bookId,
-                ideeId = id,
-                remove = true,
-                createdAt = existing?.createdAt ?: now(),
+        db.withTransaction {
+            val existing = changeDao.forIdee(id)
+            changeDao.upsert(
+                PendingIdeaChangeEntity(
+                    localId = existing?.localId ?: 0,
+                    bookId = bookId,
+                    ideeId = id,
+                    remove = true,
+                    createdAt = existing?.createdAt ?: now(),
+                )
             )
-        )
+        }
         return sendChangeNow(id)
     }
 
@@ -300,33 +300,39 @@ class IdeenRepository(
         changeDao.forIdee(ideeId)?.let { changeDao.delete(it.localId) }
     }
 
-    /** Neue Felder in die (einzige) vorgemerkte Änderung dieser Idee führen und senden. */
+    /**
+     * Neue Felder in die (einzige) vorgemerkte Änderung dieser Idee führen und senden.
+     * Lesen und Schreiben in einer Transaktion: Zwei schnelle Änderungen (Stufe, dann
+     * Text) überschrieben sonst einander.
+     */
     private suspend fun enqueueChange(bookId: Long, id: Long, fields: JsonObject, placeName: String?): ChangeResult {
-        val existing = changeDao.forIdee(id)
-        if (existing?.remove == true) return ChangeResult.Queued // wird ohnehin gelöscht
-        val merged = existing?.patch
-            ?.let { runCatching { json.parseToJsonElement(it).jsonObject }.getOrNull() }
-            .orEmpty()
-            .let { base ->
-                // Ein neuer Ort ersetzt den alten vollständig (page_id/chapter_id gehören zusammen).
-                val anchorKeys = setOf("page_id", "chapter_id")
-                val keep = if (fields.keys.any { it in anchorKeys }) base.filterKeys { it !in anchorKeys } else base
-                JsonObject(keep + fields)
-            }
-        changeDao.upsert(
-            PendingIdeaChangeEntity(
-                localId = existing?.localId ?: 0,
-                bookId = bookId,
-                ideeId = id,
-                patch = merged.toString(),
-                placeName = if (fields.keys.any { it == "page_id" || it == "chapter_id" }) placeName else existing?.placeName,
-                createdAt = existing?.createdAt ?: now(),
+        val anchorKeys = setOf("page_id", "chapter_id")
+        val movesPlace = fields.keys.any { it in anchorKeys }
+        val queued = db.withTransaction {
+            val existing = changeDao.forIdee(id)
+            if (existing?.remove == true) return@withTransaction false // wird ohnehin gelöscht
+            val base = existing?.patch
+                ?.let { runCatching { json.parseToJsonElement(it).jsonObject }.getOrNull() }
+                .orEmpty()
+            // Ein neuer Ort ersetzt den alten vollständig (page_id/chapter_id gehören zusammen).
+            val keep = if (movesPlace) base.filterKeys { it !in anchorKeys } else base
+            changeDao.upsert(
+                PendingIdeaChangeEntity(
+                    localId = existing?.localId ?: 0,
+                    bookId = bookId,
+                    ideeId = id,
+                    patch = JsonObject(keep + fields).toString(),
+                    placeName = if (movesPlace) placeName else existing?.placeName,
+                    createdAt = existing?.createdAt ?: now(),
+                )
             )
-        )
-        return sendChangeNow(id)
+            true
+        }
+        return if (queued) sendChangeNow(id) else ChangeResult.Queued
     }
 
     private suspend fun sendChangeNow(ideeId: Long): ChangeResult {
+        onQueued() // vor dem Versuch, siehe sendIdeaNow
         val outcome = flushMutex.withLock {
             val row = changeDao.forIdee(ideeId) ?: return@withLock SendOutcome.Gone
             sendChange(row)
@@ -335,10 +341,7 @@ class IdeenRepository(
             is SendOutcome.Sent -> ChangeResult.Saved
             SendOutcome.Gone -> ChangeResult.Saved
             is SendOutcome.Rejected -> ChangeResult.Stuck(outcome.code)
-            SendOutcome.Transient, SendOutcome.Unauthorized -> {
-                onQueued()
-                ChangeResult.Queued
-            }
+            SendOutcome.Transient, SendOutcome.Unauthorized -> ChangeResult.Queued
         }
     }
 
@@ -374,7 +377,7 @@ class IdeenRepository(
                 if (updated != null) SendOutcome.Sent(updated) else SendOutcome.Gone
             }
             code == 401 -> SendOutcome.Unauthorized
-            isTransient(code) -> SendOutcome.Transient
+            isTransientStatus(code) -> SendOutcome.Transient
             else -> {
                 val errorCode = errorCode(resp.errorBody()) ?: "HTTP $code"
                 changeDao.setStatusIfUnchanged(row.localId, row.patch, row.remove, PendingIdeaEntity.STATUS_STUCK, errorCode)
@@ -435,9 +438,6 @@ class IdeenRepository(
             }
             return out
         }
-
-        /** Zeitüberschreitung, Drosselung, Serverfehler: später erneut. */
-        internal fun isTransient(code: Int): Boolean = code == 408 || code == 429 || code >= 500
 
         /**
          * PATCH-Body für den Anker. Beide `null` explizit = Buch-Idee; sonst nur das

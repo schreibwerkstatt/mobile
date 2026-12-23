@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import ch.schreibwerkstatt.mobile.R
+import ch.schreibwerkstatt.mobile.data.repo.ResearchRepository
 import ch.schreibwerkstatt.mobile.locator
 import ch.schreibwerkstatt.mobile.ui.components.message
 import android.widget.Toast
@@ -319,7 +320,7 @@ internal fun rejectionText(res: android.content.res.Resources, code: String): St
     "INSUFFICIENT_ROLE" -> res.getString(R.string.error_read_only)
     "NO_BOOK_ACCESS" -> res.getString(R.string.error_unauthorized)
     "EMPTY" -> res.getString(R.string.research_error_empty)
-    "IMAGE_INVALID", "NO_IMAGE" -> res.getString(R.string.research_error_image)
+    "IMAGE_INVALID", "NO_IMAGE", ResearchRepository.CODE_IMAGE_UNREADABLE -> res.getString(R.string.research_error_image)
     "IMAGE_TOO_LARGE" -> res.getString(R.string.research_error_image_large)
     else -> res.getString(R.string.research_error_rejected, code)
 }

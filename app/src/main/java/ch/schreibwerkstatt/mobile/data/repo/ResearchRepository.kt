@@ -3,12 +3,17 @@ package ch.schreibwerkstatt.mobile.data.repo
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import ch.schreibwerkstatt.mobile.data.db.AppDatabase
 import ch.schreibwerkstatt.mobile.data.db.ResearchOutboxEntity
+import ch.schreibwerkstatt.mobile.data.net.ApiException
 import ch.schreibwerkstatt.mobile.data.net.ApiJson
 import ch.schreibwerkstatt.mobile.data.net.NetworkClient
+import ch.schreibwerkstatt.mobile.data.net.ResearchApi
 import ch.schreibwerkstatt.mobile.data.net.withApiErrors
+import ch.schreibwerkstatt.mobile.data.resultOf
 import ch.schreibwerkstatt.mobile.data.net.dto.CreateResearchRequest
 import ch.schreibwerkstatt.mobile.data.net.dto.ResearchItemDto
 import ch.schreibwerkstatt.mobile.data.net.dto.ResearchUrlDto
@@ -18,6 +23,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
+import kotlin.coroutines.cancellation.CancellationException
 import java.util.UUID
 
 /** Eingaben des Erfassen-Formulars. [url] ist bereits normalisiert und geprüft (oder leer). */
@@ -38,7 +45,7 @@ sealed interface CaptureOutcome {
     data object Queued : CaptureOutcome
     /** `409 DUPLICATE_URL`: Rückfrage «trotzdem speichern?» über [localId]. */
     data class Duplicate(val localId: Long, val existingTitle: String?) : CaptureOutcome
-    /** Vom Server abgewiesen ([code] = `error_code`); die Zeile ist verworfen, das Formular bleibt. */
+    /** Abgewiesen ([code] = `error_code` des Servers oder [ResearchRepository.CODE_IMAGE_UNREADABLE]); die Zeile ist verworfen, das Formular bleibt. */
     data class Rejected(val code: String) : CaptureOutcome
 }
 
@@ -61,9 +68,37 @@ class ResearchRepository(
     private suspend fun baseUrl(): String =
         settings.serverBaseUrlOnce() ?: error("Keine Server-URL konfiguriert")
 
-    /** Recherche-Items eines Buchs (angeheftete zuerst, dann nach `updated_at`), höchstens [ch.schreibwerkstatt.mobile.data.net.ResearchApi.LIST_LIMIT]. */
-    suspend fun list(bookId: Long): Result<List<ResearchItemDto>> = runCatching {
-        withApiErrors { net.research(baseUrl()).list(bookId) }
+    /**
+     * Alle Recherche-Items eines Buchs (angeheftete zuerst, dann nach `updated_at`),
+     * seitenweise nachgeladen bis eine Seite kürzer als das Limit ist. Verweigert der
+     * Server die volle Form (Token ohne `content:write`), gilt die Client-Form. Ein Server
+     * vor api 8 ignoriert `offset`: bringt eine Seite nichts Neues, ist die Liste
+     * [ResearchList.truncated].
+     */
+    suspend fun list(bookId: Long): Result<ResearchList> = resultOf {
+        val api = net.research(baseUrl())
+        var view: String? = ResearchApi.VIEW_BOARD
+        // Nach id: verschiebt sich die Sortierung zwischen zwei Seiten, kommt ein Item doppelt.
+        val items = LinkedHashMap<Long, ResearchItemDto>()
+        var offset = 0
+        while (true) {
+            val page = try {
+                withApiErrors { api.list(bookId, view = view, offset = offset.takeIf { it > 0 }) }
+            } catch (e: ApiException) {
+                if (view == null || e.status != 403 || e.code != "DEVICE_SCOPE_FORBIDDEN") throw e
+                view = null
+                continue
+            }
+            val before = items.size
+            page.forEach { items.putIfAbsent(it.id, it) }
+            val last = page.size < ResearchApi.LIST_LIMIT
+            if (last || items.size == before) {
+                return@resultOf ResearchList(items.values.toList(), truncated = !last)
+            }
+            offset += page.size
+        }
+        @Suppress("UNREACHABLE_CODE") // while (true) hat für den Compiler den Typ Unit
+        error("unreachable")
     }
 
     /** Vorgemerkte Erfassungen dieses Buchs (wartend, Dublette, abgewiesen). */
@@ -100,7 +135,11 @@ class ResearchRepository(
             body = note,
             urls = url?.let { listOf(ResearchUrlDto(url = it)) } ?: emptyList(),
         )
-        val image = draft.imageUri?.let { copyImage(it, draft.imageMime) }
+        // Bild nicht lesbar (Freigabe erloschen, Speicher voll): nichts anlegen und sagen,
+        // statt das Fundstück still ohne sein Bild zu speichern.
+        val image = draft.imageUri?.let {
+            copyImage(it, draft.imageMime) ?: return CaptureOutcome.Rejected(CODE_IMAGE_UNREADABLE)
+        }
         val localId = outbox.enqueue(
             ResearchOutboxEntity(
                 bookId = draft.bookId,
@@ -157,20 +196,27 @@ class ResearchRepository(
         }
     }
 
-    /** Bild in den App-Speicher kopieren; über [MAX_IMAGE_BYTES] verkleinert als JPEG. */
+    /**
+     * Bild in den App-Speicher kopieren; über [MAX_IMAGE_BYTES] verkleinert als JPEG.
+     * null = nicht lesbar; eine angefangene Kopie ist dann wieder weg.
+     */
     private suspend fun copyImage(uri: Uri, mime: String?): Pair<String, String>? = withContext(Dispatchers.IO) {
-        runCatching {
-            val dir = File(appContext.filesDir, MEDIA_DIR).apply { mkdirs() }
-            val file = File(dir, UUID.randomUUID().toString())
-            appContext.contentResolver.openInputStream(uri)?.use { input ->
+        val file = File(File(appContext.filesDir, MEDIA_DIR).apply { mkdirs() }, UUID.randomUUID().toString())
+        try {
+            appContext.contentResolver.openInputStream(uri)!!.use { input ->
                 file.outputStream().use { input.copyTo(it) }
-            } ?: return@runCatching null
+            }
+            check(file.length() > 0) { "leeres Bild" }
             var type = mime?.takeIf { it.startsWith("image/") }
                 ?: appContext.contentResolver.getType(uri)?.takeIf { it.startsWith("image/") }
                 ?: "image/jpeg"
             if (file.length() > MAX_IMAGE_BYTES && downscale(file)) type = "image/jpeg"
             file.absolutePath to type
-        }.getOrNull()
+        } catch (e: Exception) {
+            file.delete()
+            if (e is CancellationException) throw e
+            null
+        }
     }
 
     /** Auf höchstens [MAX_IMAGE_EDGE] px Kantenlänge verkleinern (Server-Limit 12 MB). */
@@ -180,19 +226,43 @@ class ResearchRepository(
         val longest = maxOf(bounds.outWidth, bounds.outHeight).takeIf { it > 0 } ?: return false
         var sample = 1
         while (longest / (sample * 2) >= MAX_IMAGE_EDGE) sample *= 2
-        val bitmap = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+        val rotation = exifRotation(file)
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
             ?: return false
-        file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }
-        bitmap.recycle()
+        // Das neue JPEG trägt keine EXIF-Daten: die Drehung in die Pixel übernehmen, sonst
+        // liegt ein Hochkant-Foto nach dem Verkleinern auf der Seite.
+        val upright = if (rotation == 0f) decoded else Bitmap.createBitmap(
+            decoded, 0, 0, decoded.width, decoded.height, Matrix().apply { postRotate(rotation) }, true,
+        )
+        file.outputStream().use { upright.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+        if (upright !== decoded) upright.recycle()
+        decoded.recycle()
         return true
     }
 
-    private companion object {
-        const val MEDIA_DIR = "outbox-media"
-        const val MAX_IMAGE_BYTES = 10L * 1024 * 1024
-        const val MAX_IMAGE_EDGE = 3000
+    private fun exifRotation(file: File): Float = try {
+        when (ExifInterface(file.absolutePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+    } catch (e: IOException) {
+        0f // kein EXIF (z.B. PNG)
+    }
+
+    companion object {
+        /** Lokal erkannt: das geteilte/gewählte Bild liess sich nicht lesen. */
+        const val CODE_IMAGE_UNREADABLE = "IMAGE_UNREADABLE"
+
+        private const val MEDIA_DIR = "outbox-media"
+        private const val MAX_IMAGE_BYTES = 10L * 1024 * 1024
+        private const val MAX_IMAGE_EDGE = 3000
     }
 }
+
+/** Recherche-Liste; [truncated] = der Server kann nicht weiterblättern, ältere Items fehlen. */
+data class ResearchList(val items: List<ResearchItemDto>, val truncated: Boolean)
 
 /** Anzeige einer vorgemerkten Erfassung in der Recherche-Liste. */
 data class QueuedResearch(

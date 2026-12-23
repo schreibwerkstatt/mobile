@@ -16,6 +16,7 @@ import ch.schreibwerkstatt.mobile.data.net.dto.PageConflictDto
 import ch.schreibwerkstatt.mobile.data.net.dto.PageDto
 import ch.schreibwerkstatt.mobile.data.net.dto.PageLockedDto
 import ch.schreibwerkstatt.mobile.data.net.dto.ResearchItemDto
+import ch.schreibwerkstatt.mobile.data.net.dto.ResearchScrapeResponse
 import ch.schreibwerkstatt.mobile.data.net.dto.ResearchUrlDto
 import ch.schreibwerkstatt.mobile.data.net.dto.RestoreResponse
 import ch.schreibwerkstatt.mobile.data.net.dto.RevisionDetailResponse
@@ -268,11 +269,24 @@ class ContractFixturesTest {
         assertEquals("link", body["kind"]?.jsonPrimitive?.content)
         assertFalse("allow_duplicate geht nur nach Rückfrage raus", "allow_duplicate" in body)
 
-        // «Trotzdem speichern»: einziges Feld ausserhalb des Schemas, siehe UNDOCUMENTED_REQUEST_FIELDS.
+        // «Trotzdem speichern»
         val forced = encode(CreateResearchRequest.serializer(), req.copy(allow_duplicate = true))
-        val unknown = unknownFields(forced, schemaObject("ResearchCreateRequest"), null, "ResearchCreateRequest")
-        assertEquals(listOf("ResearchCreateRequest.allow_duplicate"), unknown)
-        assertTrue(UNDOCUMENTED_REQUEST_FIELDS.keys.containsAll(unknown))
+        assertKnown(forced, "ResearchCreateRequest", null)
+        assertEquals("DUPLICATE_URL", decode("research-duplicate", ApiErrorDto.serializer()).code)
+        assertEquals(409, fixtures.getValue("research-duplicate").status)
+
+        // Der Replay-Schutz hängt am Header-Namen.
+        val headers = fixtures.getValue("research-create-keyed").request?.get("headers")?.jsonObject
+        assertNotNull("research-create-keyed ohne Idempotency-Key-Header", headers?.get("Idempotency-Key"))
+        assertEquals(
+            decode("research-create-keyed", ResearchItemDto.serializer()).id,
+            decode("research-create-replay", ResearchItemDto.serializer()).id,
+        )
+    }
+
+    @Test fun `research board refusal is the one the app falls back on`() {
+        assertEquals(403, fixtures.getValue("research-board-forbidden").status)
+        assertEquals("DEVICE_SCOPE_FORBIDDEN", decode("research-board-forbidden", ApiErrorDto.serializer()).code)
     }
 
     @Test fun `research list in client form still shows the note via body_snippet`() {
@@ -382,7 +396,17 @@ class ContractFixturesTest {
             "revision-restore" to RestoreResponse.serializer(),
             "chapter-create" to ChapterNodeDto.serializer(),
             "research-create" to ResearchItemDto.serializer(),
+            "research-create-leer" to ResearchItemDto.serializer(),
+            "research-create-keyed" to ResearchItemDto.serializer(),
+            "research-create-replay" to ResearchItemDto.serializer(),
+            "research-duplicate" to ApiErrorDto.serializer(),
             "research-list" to ListSerializer(ResearchItemDto.serializer()),
+            "research-board" to ListSerializer(ResearchItemDto.serializer()),
+            "research-board-forbidden" to ApiErrorDto.serializer(),
+            "research-image" to ResearchItemDto.serializer(),
+            "research-image-invalid" to ApiErrorDto.serializer(),
+            "research-scrape" to ResearchScrapeResponse.serializer(),
+            "research-scrape-empty" to ApiErrorDto.serializer(),
             "ideen-board" to IdeenBoardDto.serializer(),
             "idee-create" to IdeeDto.serializer(),
             "idee-create-replay" to IdeeDto.serializer(),
@@ -402,16 +426,7 @@ class ContractFixturesTest {
         val ERROR_FIXTURES = listOf(
             "auth-invalid-token", "scope-forbidden", "push-empty", "page-not-found", "editor-bundle-unsupported",
             "idee-not-found", "idee-content-too-long",
-        )
-
-        /**
-         * Gesendete Felder, die der Server kennt, die aber im Request-Schema der
-         * openapi.json fehlen — mit Fundstelle. Jeder Eintrag ist ein offener Punkt fürs
-         * Mutterprojekt (Schema nachziehen), kein Freibrief.
-         */
-        val UNDOCUMENTED_REQUEST_FIELDS: Map<String, String> = mapOf(
-            "ResearchCreateRequest.allow_duplicate" to
-                "docs/clients.md (Fehlercodes Recherche-Board, DUPLICATE_URL) und routes/research.js — fehlt in ResearchCreateRequest",
+            "research-duplicate", "research-board-forbidden", "research-image-invalid", "research-scrape-empty",
         )
 
         /**
@@ -435,6 +450,9 @@ class ContractFixturesTest {
             "job-check-done" to "KI-Jobs (Lektorat) nur im Mac-Client",
             "job-synonym-create" to "KI-Jobs (Synonyme) nur im Mac-Client",
             "job-synonym-done" to "KI-Jobs (Synonyme) nur im Mac-Client",
+            "idee-create-source" to "Herkunft (`source`) schicken nur Chats und Analysen; die App legt Ideen von Hand an",
+            "idee-create-source-duplicate" to "siehe idee-create-source",
+            "idee-create-source-invalid" to "siehe idee-create-source",
             "page-delete" to "Die App löscht keine Abschnitte",
         )
     }

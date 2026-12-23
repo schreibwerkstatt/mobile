@@ -7,13 +7,15 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import ch.schreibwerkstatt.mobile.ServiceLocator
 import ch.schreibwerkstatt.mobile.audio.DictationController
+import ch.schreibwerkstatt.mobile.audio.SilenceDetector
 import ch.schreibwerkstatt.mobile.data.db.BookEntity
 import ch.schreibwerkstatt.mobile.data.prefs.SettingsStore
 import ch.schreibwerkstatt.mobile.data.repo.ContentRepository
 import ch.schreibwerkstatt.mobile.data.repo.CreateIdeaResult
 import ch.schreibwerkstatt.mobile.data.repo.IdeenRepository
+import ch.schreibwerkstatt.mobile.ui.components.UiError
+import ch.schreibwerkstatt.mobile.ui.components.toUiError
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -34,7 +36,7 @@ data class IdeeCaptureState(
     val level: Float = 0f,
     val result: CreateIdeaResult? = null,
     /** Einmalige Fehlermeldung (Diktat). */
-    val message: String? = null,
+    val message: UiError? = null,
 )
 
 /**
@@ -59,6 +61,7 @@ class IdeeCaptureViewModel(
     private val _state = MutableStateFlow(IdeeCaptureState(text = initialText, bookId = preselectBookId, place = initialPlace))
     val state: StateFlow<IdeeCaptureState> = _state.asStateFlow()
 
+    private val silence = SilenceDetector(speechAmplitude = 2_500, maxSegmentMs = 60_000L, pollMs = 100L)
     private var monitorJob: Job? = null
 
     init {
@@ -113,7 +116,7 @@ class IdeeCaptureViewModel(
                     _state.update { it.copy(recording = true, level = 0f) }
                     monitorJob = viewModelScope.launch { monitorSilence() }
                 }
-                .onFailure { e -> _state.update { it.copy(message = e.message ?: e.javaClass.simpleName) } }
+                .onFailure { e -> _state.update { it.copy(message = e.toUiError()) } }
         } else {
             monitorJob?.cancel()
             monitorJob = null
@@ -123,21 +126,14 @@ class IdeeCaptureViewModel(
 
     /** Segment nach einer Sprechpause oder an der Maximaldauer selbst beenden. */
     private suspend fun monitorSilence() {
-        var spoke = false
-        var silentMs = 0L
-        var elapsedMs = 0L
-        while (dictation.isRecording) {
-            delay(POLL_MS)
-            elapsedMs += POLL_MS
-            val amplitude = dictation.currentAmplitude()
-            val target = (amplitude / LEVEL_FULL_SCALE).coerceIn(0f, 1f)
-            _state.update { it.copy(level = it.level + (target - it.level) * 0.4f) }
-            if (amplitude >= SPEECH_AMPLITUDE) { spoke = true; silentMs = 0 } else silentMs += POLL_MS
-            if ((spoke && silentMs >= SILENCE_HANGOVER_MS) || elapsedMs >= MAX_SEGMENT_MS) {
-                monitorJob = null
-                transcribe()
-                return
-            }
+        val ended = silence.awaitSegmentEnd(
+            isRecording = { dictation.isRecording },
+            amplitude = dictation::currentAmplitude,
+            onLevel = { level -> _state.update { it.copy(level = level) } },
+        )
+        if (ended) {
+            monitorJob = null
+            transcribe()
         }
     }
 
@@ -160,7 +156,7 @@ class IdeeCaptureViewModel(
                     }
                 }
                 .onFailure { e ->
-                    _state.update { it.copy(transcribing = false, message = e.message ?: e.javaClass.simpleName) }
+                    _state.update { it.copy(transcribing = false, message = e.toUiError()) }
                 }
         }
     }
@@ -171,12 +167,6 @@ class IdeeCaptureViewModel(
     }
 
     companion object {
-        private const val POLL_MS = 100L
-        private const val SPEECH_AMPLITUDE = 2_500
-        private const val SILENCE_HANGOVER_MS = 2_000L
-        private const val MAX_SEGMENT_MS = 60_000L
-        private const val LEVEL_FULL_SCALE = 12_000f
-
         /** Diktat an den bestehenden Text anhängen, durch ein Leerzeichen getrennt. */
         internal fun appendDictated(current: String, add: String): String = when {
             current.isBlank() -> add

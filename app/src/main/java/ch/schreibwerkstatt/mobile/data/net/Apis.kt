@@ -125,24 +125,32 @@ data class WritingTimeRequest(
  */
 interface ResearchApi {
     /**
-     * Nicht-archivierte Recherche-Items eines Buchs (angeheftete zuerst). Device-Token
-     * bekommen die Client-Form und ohne [limit] höchstens 50 — darum immer
-     * [LIST_LIMIT] (Server-Maximum) mitschicken.
+     * Eine Seite nicht-archivierter Recherche-Items eines Buchs (angeheftete zuerst).
+     * Device-Token bekommen ohne [limit] höchstens 50 — darum immer [LIST_LIMIT]
+     * (Server-Maximum) mitschicken. [view] = [VIEW_BOARD] liefert die volle Form (nur
+     * `content:write`, sonst 403 `DEVICE_SCOPE_FORBIDDEN`), null die Client-Form.
+     * Server vor api 8 ignorieren [view] und [offset].
      */
     @GET("research")
     suspend fun list(
         @Query("book_id") bookId: Long,
         @Query("limit") limit: Int = LIST_LIMIT,
         @Query("sort") sort: String = "updated",
+        @Query("view") view: String? = VIEW_BOARD,
+        @Query("offset") offset: Int? = null,
     ): List<ResearchItemDto>
 
     /**
      * Neues Item anlegen. 200 → [ResearchItemDto] · 400 `EMPTY`/`BOOKID_REQ`/
      * `INVALID_URL`/`INVALID_FIELD` · 409 `DUPLICATE_URL` (übersteuerbar mit
-     * `allow_duplicate`) · 401 · 403.
+     * `allow_duplicate`) · 401 · 403. [idempotencyKey] bleibt über alle Versuche derselben
+     * Erfassung gleich — der Server liefert dann das erste Fundstück erneut (ab api 8).
      */
     @POST("research")
-    suspend fun create(@Body body: CreateResearchRequest): Response<ResearchItemDto>
+    suspend fun create(
+        @Header("Idempotency-Key") idempotencyKey: String,
+        @Body body: CreateResearchRequest,
+    ): Response<ResearchItemDto>
 
     /** Bild anhängen: rohe Bytes mit `image/…`-Content-Type (z.B. `image/jpeg`), max. 12 MB. 400 `NO_IMAGE`/`IMAGE_INVALID`. */
     @POST("research/{id}/image")
@@ -155,6 +163,7 @@ interface ResearchApi {
     companion object {
         /** Server-Maximum für `limit` (`LIST_LIMIT_MAX`). */
         const val LIST_LIMIT = 200
+        const val VIEW_BOARD = "board"
     }
 }
 

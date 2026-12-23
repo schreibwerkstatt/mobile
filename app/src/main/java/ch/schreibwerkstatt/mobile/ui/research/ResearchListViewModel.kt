@@ -36,6 +36,10 @@ class ResearchListViewModel(
     private val _items = MutableStateFlow<List<ResearchItemDto>>(emptyList())
     val items: StateFlow<List<ResearchItemDto>> = _items.asStateFlow()
 
+    /** Älterer Server ohne Blättern: es fehlen Items jenseits des Limits. */
+    private val _truncated = MutableStateFlow(false)
+    val truncated: StateFlow<Boolean> = _truncated.asStateFlow()
+
     private val _loading = MutableStateFlow(false)
     val loading: StateFlow<Boolean> = _loading.asStateFlow()
 
@@ -80,7 +84,8 @@ class ResearchListViewModel(
             _loading.value = true
             research.list(bookId)
                 .onSuccess {
-                    _items.value = it
+                    _items.value = it.items
+                    _truncated.value = it.truncated
                     _loadFailed.value = false
                 }
                 .onFailure {

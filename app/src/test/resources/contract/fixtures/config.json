@@ -7,7 +7,7 @@
   "status": 200,
   "response": {
     "clientContract": {
-      "api": 7,
+      "api": 14,
       "editorApi": 1
     },
     "languagetool": {
@@ -18,7 +18,7 @@
       "enabled": false,
       "provider": "openai-compat",
       "vad": {
-        "silenceMs": 1200,
+        "silenceMs": 2000,
         "threshold": 0.015,
         "maxSegmentS": 30
       }

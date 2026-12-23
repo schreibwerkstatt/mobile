@@ -9,6 +9,7 @@ import ch.schreibwerkstatt.mobile.ServiceLocator
 import ch.schreibwerkstatt.mobile.data.db.BookEntity
 import android.net.Uri
 import ch.schreibwerkstatt.mobile.data.repo.CaptureOutcome
+import ch.schreibwerkstatt.mobile.data.resultOf
 import ch.schreibwerkstatt.mobile.data.repo.ContentRepository
 import ch.schreibwerkstatt.mobile.data.repo.ResearchDraft
 import ch.schreibwerkstatt.mobile.data.repo.ResearchRepository
@@ -71,7 +72,7 @@ class ResearchCaptureViewModel(
         if (_saving.value) return
         viewModelScope.launch {
             _saving.value = true
-            val outcome = runCatching {
+            val outcome = resultOf {
                 research.capture(
                     ResearchDraft(
                         bookId = bookId,
@@ -93,7 +94,7 @@ class ResearchCaptureViewModel(
         if (_saving.value) return
         viewModelScope.launch {
             _saving.value = true
-            val outcome = runCatching { research.resolveDuplicate(localId, keep) }
+            val outcome = resultOf { research.resolveDuplicate(localId, keep) }
             _result.value = outcome.fold({ it?.let(::toResult) }) { CaptureResult.Error(it.toUiError()) }
             _saving.value = false
         }

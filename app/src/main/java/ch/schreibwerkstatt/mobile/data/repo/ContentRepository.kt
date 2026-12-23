@@ -4,12 +4,17 @@ import ch.schreibwerkstatt.mobile.data.db.AppDatabase
 import ch.schreibwerkstatt.mobile.data.db.BookEntity
 import ch.schreibwerkstatt.mobile.data.db.PageContentHit
 import ch.schreibwerkstatt.mobile.data.db.PageEntity
+import ch.schreibwerkstatt.mobile.data.db.PageSummary
 import ch.schreibwerkstatt.mobile.data.db.PendingWriteEntity
+import ch.schreibwerkstatt.mobile.data.db.RejectedWrite
 import ch.schreibwerkstatt.mobile.data.db.TreeCacheEntity
+import ch.schreibwerkstatt.mobile.data.net.ApiException
 import ch.schreibwerkstatt.mobile.data.net.ApiJson
 import ch.schreibwerkstatt.mobile.data.net.DevicePingRequest
 import ch.schreibwerkstatt.mobile.data.net.NetworkClient
 import ch.schreibwerkstatt.mobile.data.net.WritingTimeRequest
+import ch.schreibwerkstatt.mobile.data.net.isTransientStatus
+import ch.schreibwerkstatt.mobile.data.resultOf
 import ch.schreibwerkstatt.mobile.data.net.dto.ApiErrorDto
 import ch.schreibwerkstatt.mobile.data.net.dto.BookDto
 import ch.schreibwerkstatt.mobile.data.net.dto.ChapterNodeDto
@@ -27,6 +32,7 @@ import androidx.room.withTransaction
 import ch.schreibwerkstatt.mobile.data.prefs.SettingsStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -81,7 +87,7 @@ class ContentRepository(
 
     fun observeBooks(): Flow<List<BookEntity>> = db.bookDao().observeAll()
 
-    suspend fun refreshBooks(): Result<Unit> = runCatching {
+    suspend fun refreshBooks(): Result<Unit> = resultOf {
         val books = net.content(baseUrl()).books()
         db.bookDao().upsertAll(books.map { it.toEntity() })
         // Leere Antwort NICHT als „alles gelöscht" interpretieren: `deleteMissing(emptyList)`
@@ -94,10 +100,10 @@ class ContentRepository(
     }
 
     /** Gliederung vom Server; jede erfolgreiche Antwort landet für [cachedTree] in `tree_cache`. */
-    suspend fun tree(bookId: Long): Result<TreeDto> = runCatching {
+    suspend fun tree(bookId: Long): Result<TreeDto> = resultOf {
         net.content(baseUrl()).tree(bookId).also { tree ->
             // Cache-Schreibfehler machen den erfolgreichen Abruf nicht kaputt.
-            runCatching {
+            resultOf {
                 db.treeCacheDao().upsert(
                     TreeCacheEntity(
                         bookId = bookId,
@@ -132,14 +138,14 @@ class ContentRepository(
      * schlägt der Aufruf fehl (kein Queuing). Editieren danach läuft normal
      * offline-fähig über [savePage].
      */
-    suspend fun createDiaryEntry(bookId: Long, dateIso: String): Result<Long> = runCatching {
+    suspend fun createDiaryEntry(bookId: Long, dateIso: String): Result<Long> = resultOf {
         require(DIARY_DATE_RE.matches(dateIso)) { "Ungültiges Datum: $dateIso" }
         val api = net.content(baseUrl())
         val tree = api.tree(bookId)
 
         // Schon vorhanden? → bestehende Seite öffnen statt duplizieren.
         collectPages(tree).firstOrNull { diaryDateOf(it.name) == dateIso }?.let {
-            return@runCatching it.id
+            return@resultOf it.id
         }
 
         val year = dateIso.substring(0, 4).toInt()
@@ -220,7 +226,8 @@ class ContentRepository(
 
     // ── Seiten ─────────────────────────────────────────────────────────────
 
-    fun observePages(bookId: Long): Flow<List<PageEntity>> = db.pageDao().observeForBook(bookId)
+    fun observePages(bookId: Long): Flow<List<PageSummary>> =
+        db.pageDao().observeForBook(bookId).distinctUntilChanged()
 
     /**
      * Lokale Volltextsuche im **Inhalt** der Seiten eines Buchs (Room-FTS über den
@@ -263,21 +270,21 @@ class ContentRepository(
      *    stimmig (`html`/`baseHtml`/`updatedAt`); einen neueren Server-Stand spielt der
      *    offene Editor über `pullIntoEditor` nach, sonst mergt der nächste Save.
      */
-    suspend fun loadPage(pageId: Long, bookId: Long): Result<PageEntity> = runCatching {
+    suspend fun loadPage(pageId: Long, bookId: Long): Result<PageEntity> = resultOf {
         val cached = db.pageDao().byId(pageId)
-        if (cached != null && cached.dirty) return@runCatching cached
+        if (cached != null && cached.dirty) return@resultOf cached
         // Basis-URL (DataStore) vor dem Budget auflösen: das Budget gilt nur dem Netz.
         val api = net.content(baseUrl())
         val fetch: suspend () -> PageDto = { api.page(pageId) }
         val dto = try {
             if (cached == null) fetch()
             else withTimeoutOrNull(LOAD_PAGE_NETWORK_BUDGET_MS) { fetch() }
-                ?: return@runCatching cached
+                ?: return@resultOf cached
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             cached ?: throw e
-            return@runCatching cached
+            return@resultOf cached
         }
         val entity = PageEntity(
             id = dto.id,
@@ -308,12 +315,21 @@ class ContentRepository(
      * Editor-Save: lokal persistieren, Pending-Write queuen, dann (best effort)
      * online flushen. Liefert das Resultat des Online-Versuchs.
      */
-    suspend fun savePage(pageId: Long, bookId: Long, html: String): SaveResult {
+    suspend fun savePage(pageId: Long, bookId: Long, html: String): SaveResult =
+        pushSave(queueSave(pageId, bookId, html))
+
+    /**
+     * Erster Teil eines Saves, rein lokal: Text in den Cache (dirty), Pending-Write in die
+     * Queue. Danach kann der Text nicht mehr verloren gehen — die EditorBridge quittiert
+     * dem Editor den Save darum hier und nicht erst nach [pushSave], das hinter einem
+     * laufenden Pull oder in einem Netz-Timeout hängen kann. Liefert die `localId`.
+     *
+     * Atomar, damit nach einem Prozess-Tod/Cancel nie eine dirty-Seite OHNE zugehörigen
+     * Pending-Write zurückbleibt (die sonst weder gepusht noch gepullt würde → eingefroren).
+     */
+    suspend fun queueSave(pageId: Long, bookId: Long, html: String): Long {
         val deviceId = settings.deviceId()
-        // 1) Lokal persistieren (dirty) + Queue konsolidieren — ATOMAR, damit nach einem
-        //    Prozess-Tod/Cancel nie eine dirty-Seite OHNE zugehörigen Pending-Write
-        //    zurückbleibt (die sonst weder gepusht noch gepullt würde → eingefroren).
-        val localId = db.withTransaction {
+        return db.withTransaction {
             // Basis-Stand in derselben Transaktion VOR der lokalen Mutation lesen:
             // updateHtml lässt updatedAt unberührt, hier steht also der zuletzt
             // bestätigte Server-Stand. Geht als expected_updated_at mit, damit der Server
@@ -327,9 +343,12 @@ class ContentRepository(
             // Ersetzt dieser Save einen noch ausstehenden Write, erbt er dessen Kennungen:
             // War der schon unterwegs und die Antwort ging verloren, steht sein Stand
             // vielleicht schon am Server — der Flush darf dann nicht gegen sich selbst 409en.
-            val ownSaveIds = db.pendingWriteDao().pendingForPage(pageId)
+            // Gilt für jeden Status: auch ein gesperrter/abgelehnter Write kann erneut
+            // rausgegangen sein. Der neue Stand ersetzt sie alle — eine liegen gebliebene
+            // Zeile meldete sonst einen Zustand, den es nicht mehr gibt.
+            val ownSaveIds = db.pendingWriteDao().latestForPage(pageId)
                 ?.saveIdsForSuccessor().orEmpty()
-            db.pendingWriteDao().deletePendingForPage(pageId)
+            db.pendingWriteDao().deleteAllForPage(pageId)
             db.pendingWriteDao().insert(
                 PendingWriteEntity(
                     pageId = pageId,
@@ -343,13 +362,14 @@ class ContentRepository(
                 )
             )
         }
-        // 2) Online-Versuch (serialisiert gegen andere Flushes/Pulls).
-        return syncMutex.withLock {
-            try {
-                flushOne(localId)
-            } catch (e: AuthLostException) {
-                SaveResult.Queued   // bleibt pending, wird nach dem Neu-Koppeln geflusht
-            }
+    }
+
+    /** Zweiter Teil: Online-Versuch für [localId], serialisiert gegen andere Flushes/Pulls. */
+    suspend fun pushSave(localId: Long): SaveResult = syncMutex.withLock {
+        try {
+            flushOne(localId)
+        } catch (e: AuthLostException) {
+            SaveResult.Queued   // bleibt pending, wird nach dem Neu-Koppeln geflusht
         }
     }
 
@@ -388,7 +408,7 @@ class ContentRepository(
             db.pendingWriteDao().byId(localId)?.also {
                 if (it.sentAt == null) db.pendingWriteDao().markSent(localId, nowMillis())
             }
-        } ?: return SaveResult.Queued
+        } ?: return SaveResult.Superseded
         val pageId = w.pageId
         val api = try {
             net.content(baseUrl())
@@ -430,12 +450,12 @@ class ContentRepository(
                 // baut aber auf dem Gesendeten auf. Darum bleibt die Basis das Gesendete mit
                 // dem gesendeten, jetzt veralteten Stempel: Der nächste Push mergt damit
                 // erneut auf dem Server und trägt die fremden Änderungen mit, statt sie mit
-                // passendem Stempel still zu überschreiben. Ändert der Merge den Text nicht
-                // (nur Normalisierung), gilt die Antwort wie ein gewöhnlicher Erfolg. Ein
+                // passendem Stempel still zu überschreiben. Ändert der Merge weder Text noch
+                // Auszeichnung (nur Normalisierung), gilt die Antwort wie ein gewöhnlicher Erfolg. Ein
                 // Replay, dessen Stand vom Gesendeten abweicht, ist ein gemergter Write, dessen
                 // Antwort verloren ging (der Replay selbst trägt kein `merged`).
                 val merged = (dto?.merged == true || dto?.save_match == "replay") && expected != null &&
-                    HtmlText.toPlain(serverHtml) != HtmlText.toPlain(w.html)
+                    !HtmlText.sameContent(serverHtml, w.html)
                 val nextStamp = if (merged) expected else dto?.updated_at
                 val nextBaseHtml = if (merged) w.html else serverHtml
                 val applied = db.withTransaction {
@@ -461,7 +481,7 @@ class ContentRepository(
                     }
                 }
                 db.pageDao().byId(pageId)?.let { SaveResult.Saved(it, merged = merged && applied) }
-                    ?: SaveResult.Queued
+                    ?: SaveResult.Superseded
             }
             resp.code() == 401 -> {
                 // Token ungültig (der AuthInterceptor hat es schon verworfen). NICHT als
@@ -495,8 +515,8 @@ class ContentRepository(
                 )
                 SaveResult.Locked(l?.locked_by_email, l?.expires_at)
             }
-            resp.code() >= 500 -> {
-                // Transienter Serverfehler (500/502/503/504): pending LASSEN, damit der
+            isTransientStatus(resp.code()) -> {
+                // Vorübergehend (408/429/5xx): pending LASSEN, damit der
                 // nächste flushPending es erneut versucht. Als FAILED zu parken hiesse,
                 // die dirty-Seite friert ein (Pull überspringt dirty, flushPending retryt
                 // nur pending) — bis der Nutzer sie zufällig neu editiert.
@@ -507,13 +527,11 @@ class ContentRepository(
                 SaveResult.Queued
             }
             else -> {
-                // Nicht-transienter Client-Fehler (4xx ausser 409/423): erneuter Versuch
-                // hilft nicht → als failed parken.
-                val e = parseError(resp.errorBody(), ApiErrorDto.serializer())
-                db.pendingWriteDao().setRejected(
-                    localId, PendingWriteEntity.STATUS_FAILED, e?.code ?: "HTTP ${resp.code()}"
-                )
-                SaveResult.Queued
+                // Dauerhafte Ablehnung (übrige 4xx): von selbst nicht wiederholen, als
+                // failed parken — sichtbar in Editor, Sync-Streifen und Einstellungen.
+                val code = parseError(resp.errorBody(), ApiErrorDto.serializer())?.code ?: "HTTP ${resp.code()}"
+                db.pendingWriteDao().setRejected(localId, PendingWriteEntity.STATUS_FAILED, code)
+                SaveResult.Rejected(code)
             }
         }
     }
@@ -560,7 +578,7 @@ class ContentRepository(
      * Konflikt auflösen: Server-Version laden und lokal übernehmen (lokale
      * Änderung verwerfen). Für v1 die einfache „Server gewinnt"-Variante.
      */
-    suspend fun resolveWithServerVersion(pageId: Long, bookId: Long): Result<PageEntity> = runCatching {
+    suspend fun resolveWithServerVersion(pageId: Long, bookId: Long): Result<PageEntity> = resultOf {
         syncMutex.withLock {
             val dto = net.content(baseUrl()).page(pageId)
             // Alle Pending-Writes der Seite verwerfen (auch verwaiste conflict/failed-Zeilen),
@@ -584,7 +602,7 @@ class ContentRepository(
      * noch nicht durchgesetzte Änderung (aus dem dirty-Cache) und der aktuelle
      * Server-Stand (frisch geladen). Rein lesend — verändert weder Cache noch Queue.
      */
-    suspend fun conflictPreview(pageId: Long): Result<ConflictPreview> = runCatching {
+    suspend fun conflictPreview(pageId: Long): Result<ConflictPreview> = resultOf {
         val localHtml = db.pageDao().byId(pageId)?.html
         val serverHtml = net.content(baseUrl()).page(pageId).html
         ConflictPreview(
@@ -601,7 +619,7 @@ class ContentRepository(
      * Server-Stand gesetzt. Schlägt der Push fehl (offline/erneuter Fremd-Save),
      * bleibt der Konflikt-Pending-Write bestehen.
      */
-    suspend fun resolveWithLocalVersion(pageId: Long, bookId: Long): Result<PageEntity> = runCatching {
+    suspend fun resolveWithLocalVersion(pageId: Long, bookId: Long): Result<PageEntity> = resultOf {
         syncMutex.withLock {
             val pending = db.pendingWriteDao().latestForPage(pageId)
                 ?: error("Kein lokaler Stand für Seite $pageId")
@@ -611,8 +629,11 @@ class ContentRepository(
             )) {
                 is SaveResult.Saved -> result.page
                 is SaveResult.Conflict -> error("Erneuter Konflikt beim Überschreiben")
-                is SaveResult.Locked -> error("Seite gesperrt")
-                SaveResult.Queued -> error("Server nicht erreichbar")
+                is SaveResult.Locked -> throw ApiException(423, null)
+                is SaveResult.Rejected -> error("Abgelehnt: ${result.code}")
+                // Ein neuer Save kam dazwischen und hat den Konflikt-Write ersetzt.
+                SaveResult.Superseded -> error("Erneuter Konflikt beim Überschreiben")
+                SaveResult.Queued -> throw java.io.IOException("Server nicht erreichbar")
             }
         }
     }
@@ -620,7 +641,7 @@ class ContentRepository(
     // ── Seiten-Versionen (Revisions) ─────────────────────────────────────────
 
     /** Versionsliste einer Seite (Metadaten, ohne HTML-Body). */
-    suspend fun pageRevisions(pageId: Long): Result<List<RevisionDto>> = runCatching {
+    suspend fun pageRevisions(pageId: Long): Result<List<RevisionDto>> = resultOf {
         net.content(baseUrl()).revisions(pageId).revisions
     }
 
@@ -628,7 +649,7 @@ class ContentRepository(
      * Eine einzelne Revision inkl. vollem `body_html` (für die Vorschau), dazu die Meta
      * ihrer unmittelbaren Vorgängerin (`prev`, ohne Body; null bei der ältesten).
      */
-    suspend fun pageRevision(pageId: Long, revId: Long): Result<Pair<RevisionDto, RevisionDto?>> = runCatching {
+    suspend fun pageRevision(pageId: Long, revId: Long): Result<Pair<RevisionDto, RevisionDto?>> = resultOf {
         val resp = net.content(baseUrl()).revision(pageId, revId)
         val rev = resp.revision ?: error("Revision $revId nicht gefunden")
         rev to resp.prev
@@ -639,7 +660,7 @@ class ContentRepository(
      * `main`-Revision an; danach holen wir den frischen Seitenstand und übernehmen ihn
      * in den lokalen Cache (und verwerfen evtl. Pending-Writes — „Server gewinnt").
      */
-    suspend fun restoreRevision(pageId: Long, revId: Long, bookId: Long): Result<PageEntity> = runCatching {
+    suspend fun restoreRevision(pageId: Long, revId: Long, bookId: Long): Result<PageEntity> = resultOf {
         syncMutex.withLock {
             val api = net.content(baseUrl())
             val resp = api.restoreRevision(pageId, revId)
@@ -665,8 +686,8 @@ class ContentRepository(
      */
     suspend fun flushPage(pageId: Long): Boolean {
         syncMutex.withLock {
-            val w = db.pendingWriteDao().pendingForPage(pageId)
-            if (w != null) {
+            val w = db.pendingWriteDao().latestForPage(pageId)
+            if (w != null && w.status in PendingWriteEntity.AUTO_RETRY) {
                 try {
                     flushOne(w.localId)
                 } catch (e: AuthLostException) {
@@ -734,10 +755,11 @@ class ContentRepository(
      * Buchliste auffrischen und für jedes Buch den Delta-Pull fahren. Delta-Pull ist
      * dirty-sicher (siehe [SyncEngine]) — lokale Pending-Writes bleiben unangetastet.
      * Schlägt ein Buch fehl, läuft der Rest trotzdem; der erste Fehler wird am Ende
-     * als `Result.failure` gemeldet (für WorkManager-Retry).
+     * als `Result.failure` gemeldet (für WorkManager-Retry). [retryRejected] sendet auch
+     * dauerhaft abgelehnte Writes nochmals (nur auf Wunsch des Nutzers).
      */
-    suspend fun syncAllBooks(): Result<Unit> = runCatching {
-        flushPending()
+    suspend fun syncAllBooks(retryRejected: Boolean = false): Result<Unit> = resultOf {
+        flushPending(retryRejected)
         refreshBooks().getOrThrow()
         var firstError: Throwable? = null
         for (book in db.bookDao().all()) {
@@ -746,25 +768,71 @@ class ContentRepository(
         firstError?.let { throw it }
     }
 
-    /** Ein 401 bricht den Lauf ab (Result.failure); die Writes bleiben pending. */
-    suspend fun flushPending(): Result<Int> =
-        syncMutex.withLock { sync.flushPending { localId -> flushOne(localId) } }
-
-    fun observePending() = db.pendingWriteDao().observePending()
-
-    /** Anzahl noch nicht zum Server durchgedrungener Queue-Einträge (jeder Status). */
-    suspend fun unsyncedCount(): Int = db.pendingWriteDao().count()
-
     /**
-     * Lokalen Cache samt Queue und Sync-Cursorn leeren — beim Koppeln mit einem
-     * ANDEREN Server: Seiten-IDs sind serverlokal, die alte Queue würde sonst fremde
-     * Seiten-IDs gegen den neuen Server flushen.
+     * Wartende und gesperrte Writes senden, mit [retryRejected] auch abgelehnte. Ein 401
+     * bricht den Lauf ab (Result.failure); die Writes bleiben pending.
      */
-    suspend fun clearLocalData() = syncMutex.withLock {
-        withContext(Dispatchers.IO) { db.clearAllTables() }
+    suspend fun flushPending(retryRejected: Boolean = false): Result<Int> = syncMutex.withLock {
+        val statuses = PendingWriteEntity.AUTO_RETRY +
+            if (retryRejected) listOf(PendingWriteEntity.STATUS_FAILED) else emptyList()
+        sync.flushPending(statuses) { localId -> flushOne(localId) }
     }
 
-    suspend fun devicePing(bookId: Long, pageId: Long?) = runCatching {
+    /** Anzahl Abschnitte, deren Änderung noch von selbst gesendet wird (wartend oder gesperrt). */
+    fun observePendingCount(): Flow<Int> =
+        db.pendingWriteDao().observeCount(PendingWriteEntity.AUTO_RETRY).distinctUntilChanged()
+
+    /** Vom Server dauerhaft abgelehnte Änderungen — warten auf den Nutzer. */
+    fun observeRejected(): Flow<List<RejectedWrite>> =
+        db.pendingWriteDao().observeRejected().distinctUntilChanged()
+
+    /** Eine abgelehnte Änderung erneut senden. */
+    suspend fun retryRejected(localId: Long): SaveResult = pushSave(localId)
+
+    /**
+     * Eine abgelehnte Änderung aufgeben: Der Abschnitt zeigt wieder den Stand, auf dem sie
+     * aufbaute; ohne bekannte Basis oder wenn es ihn am Server nicht mehr gibt, fällt er
+     * aus dem Cache. Nichts tun, wenn die Zeile inzwischen zugestellt oder ersetzt ist.
+     */
+    suspend fun discardRejected(localId: Long) = syncMutex.withLock {
+        db.withTransaction {
+            val w = db.pendingWriteDao().byId(localId) ?: return@withTransaction
+            if (w.status != PendingWriteEntity.STATUS_FAILED) return@withTransaction
+            val page = db.pageDao().byId(w.pageId)
+            db.pendingWriteDao().deleteAllForPage(w.pageId)
+            val base = page?.baseHtml
+            if (base == null || w.note in GONE_CODES) {
+                db.pageDao().delete(w.pageId)
+            } else {
+                db.pageDao().applyServerVersion(
+                    w.pageId, base, HtmlText.toPlain(base), page.updatedAt, page.name, base,
+                )
+            }
+        }
+    }
+
+    /**
+     * Alles, was dieses Gerät noch nicht zum Server gebracht hat (jeder Status): Abschnitte,
+     * neue Ideen, Ideen-Änderungen und Recherche-Fundstücke — [clearLocalData] löscht sie.
+     */
+    suspend fun unsyncedCount(): Int =
+        db.pendingWriteDao().countPages() + db.pendingIdeaDao().countAll() +
+            db.pendingIdeaChangeDao().countAll() + db.researchOutboxDao().countAll()
+
+    /**
+     * Lokalen Cache samt Queues und Sync-Cursorn leeren — beim Koppeln mit einem
+     * ANDEREN Server: IDs sind serverlokal, die alten Queues würden sonst fremde IDs
+     * gegen den neuen Server senden. Die Bildkopien der Recherche-Queue gehen mit.
+     */
+    suspend fun clearLocalData() = syncMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val images = db.researchOutboxDao().imagePaths()
+            db.clearAllTables()
+            images.forEach { java.io.File(it).delete() }
+        }
+    }
+
+    suspend fun devicePing(bookId: Long, pageId: Long?) = resultOf {
         net.content(baseUrl()).devicePing(
             bookId, DevicePingRequest(device_id = settings.deviceId(), page_id = pageId)
         )
@@ -775,7 +843,7 @@ class ContentRepository(
      * vergangenen Delta-Sekunden. Der Server addiert sie pro (User, Buch, Tag)
      * auf; die App speichert nichts davon. Fehler/Offline werden geschluckt.
      */
-    suspend fun writingTime(bookId: Long, seconds: Int) = runCatching {
+    suspend fun writingTime(bookId: Long, seconds: Int) = resultOf {
         net.content(baseUrl()).writingTime(
             WritingTimeRequest(book_id = bookId, seconds = seconds)
         )
@@ -802,6 +870,9 @@ private fun BookDto.toEntity() = BookEntity(
 
 /** `buchtyp`-Wert für Tagebuch-Bücher (Server-Schema). */
 const val BUCHTYP_TAGEBUCH = "tagebuch"
+
+/** `error_code`s, nach denen es den Abschnitt am Server nicht mehr gibt. */
+private val GONE_CODES = setOf("PAGE_NOT_FOUND", "NOT_FOUND", "HTTP 404", "HTTP 410")
 
 private val WHITESPACE_RE = Regex("""\s+""")
 private val DIARY_DATE_RE = Regex("""\d{4}-\d{2}-\d{2}""")

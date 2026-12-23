@@ -169,6 +169,25 @@ class MigrationTest {
         }
     }
 
+    @Test fun `7 to 8 keeps queued research and gives each row its own idempotency key`() = runTest {
+        createFromSchema(7).use { db ->
+            for (i in 1..2) db.execSQL(
+                "INSERT INTO research_outbox (bookId, payload, step, status, createdAt) VALUES (1, '{\"n\":$i}', 0, 'pending', $i)"
+            )
+        }
+
+        val db = Room.databaseBuilder(ctx, AppDatabase::class.java, dbName)
+            .addMigrations(*ALL_MIGRATIONS).allowMainThreadQueries().build()
+        try {
+            val rows = db.researchOutboxDao().pending()
+            assertEquals(listOf("{\"n\":1}", "{\"n\":2}"), rows.map { it.payload })
+            rows.forEach { assertEquals(4, UUID.fromString(it.idempotencyKey).version()) }
+            assertNotEquals(rows[0].idempotencyKey, rows[1].idempotencyKey)
+        } finally {
+            db.close()
+        }
+    }
+
     /** Legt die DB im Stand von [version] laut `app/schemas/…/<version>.json` an. */
     private fun createFromSchema(version: Int): SQLiteDatabase {
         val file = File("schemas/${AppDatabase::class.java.name}/$version.json")

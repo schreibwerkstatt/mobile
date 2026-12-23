@@ -45,6 +45,22 @@ class AuthInterceptorHeaderTest {
         assertTrue("onUnauthorized sollte bei 401 gefeuert haben", cleared)
     }
 
+    @Test
+    fun late401OfAnOldTokenKeepsTheNewOne() {
+        val tokens = ArrayDeque(listOf("swd_old", "swd_new"))
+        var cleared = false
+        runInterceptor(AuthInterceptor(token = { tokens.removeFirst() }, onUnauthorized = { cleared = true }), responseCode = 401)
+        assertTrue("neues Token darf nicht verworfen werden", !cleared)
+    }
+
+    @Test
+    fun userAgentIsHeaderSafe() {
+        assertEquals(
+            "(Hersteller Modell; Android ?)",
+            AuthInterceptor.userAgent("Hersteller\u4e2d", "Modell\u00e9", null).substringAfter(' '),
+        )
+    }
+
     private fun runInterceptor(interceptor: AuthInterceptor, responseCode: Int = 200): Request {
         lateinit var captured: Request
         val chain = object : Interceptor.Chain {

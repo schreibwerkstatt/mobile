@@ -105,6 +105,7 @@ fun TreeScreen(
     val state by vm.state.collectAsStateWithLifecycle()
     val online by coordinator.online.collectAsStateWithLifecycle()
     val pendingCount by coordinator.pendingCount.collectAsStateWithLifecycle()
+    val rejected by coordinator.rejected.collectAsStateWithLifecycle()
     val swipeToHistory by remember(context) { context.locator.settings.swipeToHistory }
         .collectAsStateWithLifecycle(initialValue = true)
     val scrollBehavior = TopAppBarDefaults.enterAlwaysScrollBehavior()
@@ -206,7 +207,7 @@ fun TreeScreen(
                     },
                     scrollBehavior = scrollBehavior,
                 )
-                SyncStatusBar(online = online, pendingCount = pendingCount)
+                SyncStatusBar(online = online, pendingCount = pendingCount, rejectedCount = rejected.size)
                 if (!calendar && state.rows.isNotEmpty()) {
                     SearchField(
                         query = query,

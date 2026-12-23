@@ -165,7 +165,7 @@ class PairingViewModel(
                     }
                     settings.setServerBaseUrl(normalized)
                     val label = _state.value.deviceName.ifBlank { "Android" }
-                    tokenStore.save(token, label, null)
+                    tokenStore.save(token, label)
                     _state.value = _state.value.copy(busy = false, paired = true)
                 }
                 is VerifyResult.Unauthorized ->
