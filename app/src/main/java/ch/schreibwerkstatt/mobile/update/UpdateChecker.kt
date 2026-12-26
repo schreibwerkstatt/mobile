@@ -6,9 +6,11 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import ch.schreibwerkstatt.mobile.data.net.BaseHttpClient
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Beschreibt das neueste GitHub-Release (Distributionskanal für die APK).
@@ -31,7 +33,7 @@ sealed interface UpdateCheckResult {
  * Fragt die GitHub-Releases-API nach der neuesten App-Version und vergleicht sie
  * mit der installierten ([BuildConfig.VERSION_NAME]).
  *
- * Bewusst ein **eigener**, schlanker OkHttp-Client ohne [AuthInterceptor]: An
+ * Bewusst **ohne** [AuthInterceptor] (nur [BaseHttpClient], das keinen trägt): An
  * GitHub darf NIE das `swd_…`-Device-Token gehen — das gehört nur an die
  * Mutterprojekt-Server-API. GitHub ist hier reiner APK-Distributionskanal.
  */
@@ -43,8 +45,7 @@ open class UpdateChecker(
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
 
     private val http: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
+        BaseHttpClient.newBuilder()
             .readTimeout(20, TimeUnit.SECONDS)
             .build()
     }
@@ -59,9 +60,7 @@ open class UpdateChecker(
         try {
             http.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext UpdateCheckResult.Failed("HTTP ${resp.code}")
-                val body = resp.body?.string()
-                    ?: return@withContext UpdateCheckResult.Failed("Leere Antwort")
-                val release = json.decodeFromString<GhRelease>(body)
+                val release = json.decodeFromString<GhRelease>(resp.body.string())
                 val asset = release.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
                     ?: return@withContext UpdateCheckResult.Failed("Kein APK im Release")
                 val latest = stripV(release.tagName)
@@ -78,6 +77,8 @@ open class UpdateChecker(
                     UpdateCheckResult.UpToDate
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             UpdateCheckResult.Failed(e.message ?: e.javaClass.simpleName)
         }

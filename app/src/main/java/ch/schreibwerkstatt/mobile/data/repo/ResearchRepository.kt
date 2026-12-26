@@ -4,8 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
-import android.media.ExifInterface
 import android.net.Uri
+import androidx.exifinterface.media.ExifInterface
 import ch.schreibwerkstatt.mobile.data.db.AppDatabase
 import ch.schreibwerkstatt.mobile.data.db.ResearchOutboxEntity
 import ch.schreibwerkstatt.mobile.data.net.ApiException
@@ -65,9 +65,6 @@ class ResearchRepository(
     private val outbox: ResearchOutbox,
     private val appContext: Context,
 ) {
-    private suspend fun baseUrl(): String =
-        settings.serverBaseUrlOnce() ?: error("Keine Server-URL konfiguriert")
-
     /**
      * Alle Recherche-Items eines Buchs (angeheftete zuerst, dann nach `updated_at`),
      * seitenweise nachgeladen bis eine Seite kürzer als das Limit ist. Verweigert der
@@ -76,7 +73,7 @@ class ResearchRepository(
      * [ResearchList.truncated].
      */
     suspend fun list(bookId: Long): Result<ResearchList> = resultOf {
-        val api = net.research(baseUrl())
+        val api = net.research(settings.requireServerBaseUrl())
         var view: String? = ResearchApi.VIEW_BOARD
         // Nach id: verschiebt sich die Sortierung zwischen zwei Seiten, kommt ein Item doppelt.
         val items = LinkedHashMap<Long, ResearchItemDto>()
@@ -219,36 +216,59 @@ class ResearchRepository(
         }
     }
 
-    /** Auf höchstens [MAX_IMAGE_EDGE] px Kantenlänge verkleinern (Server-Limit 12 MB). */
+    /**
+     * Auf höchstens [MAX_IMAGE_EDGE] px Kantenlänge verkleinern (Server-Limit 12 MB). Reicht
+     * der Speicher nicht, mit halber Auflösung nochmals; klappt auch das nicht, bleibt das
+     * Original (false), und der Server entscheidet.
+     */
     private fun downscale(file: File): Boolean {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         val longest = maxOf(bounds.outWidth, bounds.outHeight).takeIf { it > 0 } ?: return false
-        var sample = 1
-        while (longest / (sample * 2) >= MAX_IMAGE_EDGE) sample *= 2
-        val rotation = exifRotation(file)
-        val decoded = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
-            ?: return false
-        // Das neue JPEG trägt keine EXIF-Daten: die Drehung in die Pixel übernehmen, sonst
-        // liegt ein Hochkant-Foto nach dem Verkleinern auf der Seite.
-        val upright = if (rotation == 0f) decoded else Bitmap.createBitmap(
-            decoded, 0, 0, decoded.width, decoded.height, Matrix().apply { postRotate(rotation) }, true,
-        )
-        file.outputStream().use { upright.compress(Bitmap.CompressFormat.JPEG, 85, it) }
-        if (upright !== decoded) upright.recycle()
-        decoded.recycle()
-        return true
+        var sample = imageSampleSize(longest)
+        repeat(3) {
+            try {
+                return reencode(file, sample)
+            } catch (e: OutOfMemoryError) {
+                sample *= 2
+            }
+        }
+        return false
     }
 
-    private fun exifRotation(file: File): Float = try {
-        when (ExifInterface(file.absolutePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-            else -> 0f
+    private fun reencode(file: File, sample: Int): Boolean {
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+            ?: return false
+        val scaled = File(file.path + ".tmp")
+        try {
+            // Verkleinern und Drehen in einem Schritt. Das neue JPEG trägt keine EXIF-Daten:
+            // ohne die Drehung in den Pixeln läge ein Hochkant-Foto auf der Seite.
+            val factor = minOf(1f, MAX_IMAGE_EDGE / maxOf(decoded.width, decoded.height).toFloat())
+            val matrix = exifMatrix(file).apply { preScale(factor, factor) }
+            val upright = if (matrix.isIdentity) decoded else {
+                Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            }
+            try {
+                val written = scaled.outputStream().use { upright.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+                return written && scaled.renameTo(file)
+            } finally {
+                if (upright !== decoded) upright.recycle()
+            }
+        } finally {
+            decoded.recycle()
+            scaled.delete()
         }
-    } catch (e: IOException) {
-        0f // kein EXIF (z.B. PNG)
+    }
+
+    /** Drehung und Spiegelung laut EXIF als Matrix. */
+    private fun exifMatrix(file: File): Matrix = Matrix().apply {
+        val exif = try {
+            ExifInterface(file)
+        } catch (e: IOException) {
+            return@apply // kein EXIF
+        }
+        if (exif.isFlipped) postScale(-1f, 1f)
+        postRotate(exif.rotationDegrees.toFloat())
     }
 
     companion object {
@@ -258,6 +278,17 @@ class ResearchRepository(
         private const val MEDIA_DIR = "outbox-media"
         private const val MAX_IMAGE_BYTES = 10L * 1024 * 1024
         private const val MAX_IMAGE_EDGE = 3000
+
+        /**
+         * Grobe Verkleinerung schon beim Dekodieren: danach ist die lange Kante höchstens
+         * 1,5 × [MAX_IMAGE_EDGE] (rund 60 MB statt über 100 MB bei einem 50-MP-Foto), aber
+         * gröber als 2250 px wird nie verkleinert; den Rest macht die Matrix.
+         */
+        internal fun imageSampleSize(longestEdge: Int): Int {
+            var sample = 1
+            while (longestEdge / sample > MAX_IMAGE_EDGE * 3 / 2) sample *= 2
+            return sample
+        }
     }
 }
 

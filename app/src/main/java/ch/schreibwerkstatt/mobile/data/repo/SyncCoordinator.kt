@@ -12,6 +12,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -19,8 +21,8 @@ import kotlinx.coroutines.launch
  * App-weiter Sync-Koordinator (lebt im Application-Scope, überdauert einzelne
  * ViewModels). Aufgaben:
  *
- *  1. **Auto-Flush:** Sobald die Verbindung (wieder) da ist und ein Token vorliegt,
- *     wird die Pending-Write-Queue best-effort geflusht ([ContentRepository.flushPending]),
+ *  1. **Auto-Flush:** Sobald Verbindung UND Token da sind — nach einem Funkloch, beim
+ *     App-Start, nach dem (Neu-)Koppeln —, wird die Pending-Write-Queue best-effort geflusht ([ContentRepository.flushPending]),
  *     ebenso das offline Erfasste (Ideen, Recherche — [flushCaptures]).
  *  2. **Periodischer Pull:** Registriert/entfernt den [PeriodicSyncWorker]
  *     (WorkManager, stündlich) je nach Nutzer-Einstellung `backgroundSync`.
@@ -52,6 +54,17 @@ class SyncCoordinator(
     val rejected: StateFlow<List<RejectedWrite>> =
         repository.observeRejected().stateIn(scope, SharingStarted.Eagerly, emptyList())
 
+    /** Alles noch nicht Übertragene inkl. Ideen und Recherche, jeder Status. */
+    val unsyncedCount: StateFlow<Int> =
+        repository.observeUnsynced().stateIn(scope, SharingStarted.Eagerly, 0)
+
+    private val _syncError = MutableStateFlow<Throwable?>(null)
+
+    /** Fehler des letzten manuellen Voll-Syncs, bis ihn die UI mit [consumeSyncError] abholt. */
+    val syncError: StateFlow<Throwable?> = _syncError.asStateFlow()
+
+    fun consumeSyncError() { _syncError.value = null }
+
     private val _syncing = MutableStateFlow(false)
 
     /** True während ein manueller Voll-Sync ([syncAllNow]) läuft. */
@@ -60,10 +73,12 @@ class SyncCoordinator(
     /** Beim App-Start aufrufen (App.onCreate). Idempotent — nur einmal nötig. */
     fun start() {
         scope.launch {
-            // online ist ein StateFlow → emittiert nur bei echtem Wechsel.
-            // Der Startwert (true) löst einen Flush ggf. liegen gebliebener
-            // Pending-Writes aus früheren Sessions aus (harmlos, wenn leer).
-            online.collect { isOnline -> if (isOnline) flushNow() }
+            // Nur bei echtem Wechsel. Der Startwert (true) löst einen Flush ggf. liegen
+            // gebliebener Pending-Writes aus früheren Sessions aus (harmlos, wenn leer);
+            // nach dem Neu-Koppeln geht raus, was seit dem 401 gewartet hat.
+            combine(online, tokenStore.isPaired) { isOnline, paired -> isOnline && paired }
+                .distinctUntilChanged()
+                .collect { ready -> if (ready) flushNow() }
         }
         scope.launch {
             // Periodischen Pull an die Nutzer-Einstellung koppeln.
@@ -81,10 +96,18 @@ class SyncCoordinator(
         scope.launch { resultOf { flushCaptures() } }
     }
 
+    /** „Erneut versuchen" für Texte, die sich nirgends ablegen liessen ([ContentRepository.unsecuredSaves]). */
+    fun retryUnsecured() {
+        scope.launch {
+            repository.recoverRescued()
+            flushNow()
+        }
+    }
+
     /**
-     * Manueller Voll-Sync über alle Bücher (Push + Pull); versucht auch abgelehnte
-     * Änderungen erneut. Setzt [syncing] für die
-     * UI. No-op, wenn kein Token vorliegt oder bereits ein Voll-Sync läuft.
+     * Manueller Voll-Sync: Ideen und Recherche nachsenden, dann alle Bücher (Push + Pull);
+     * versucht auch abgelehnte Abschnitts-Änderungen erneut. Setzt [syncing] und bei einem
+     * Fehlschlag [syncError] für die UI. No-op, wenn kein Token vorliegt oder bereits ein Voll-Sync läuft.
      */
     fun syncAllNow() {
         if (tokenStore.token() == null) return
@@ -92,7 +115,9 @@ class SyncCoordinator(
         _syncing.value = true
         scope.launch {
             try {
-                repository.syncAllBooks(retryRejected = true)
+                _syncError.value = null
+                resultOf { flushCaptures() }
+                repository.syncAllBooks(retryRejected = true).onFailure { _syncError.value = it }
             } finally {
                 _syncing.value = false
             }

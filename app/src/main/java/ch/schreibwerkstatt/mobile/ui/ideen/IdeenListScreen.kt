@@ -1,5 +1,6 @@
 package ch.schreibwerkstatt.mobile.ui.ideen
 
+import androidx.compose.ui.platform.LocalResources
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -31,7 +32,6 @@ import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.TaskAlt
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -75,8 +75,9 @@ import ch.schreibwerkstatt.mobile.R
 import ch.schreibwerkstatt.mobile.data.db.PendingIdeaEntity
 import ch.schreibwerkstatt.mobile.data.net.dto.IdeeDto
 import ch.schreibwerkstatt.mobile.data.repo.IdeeView
-import ch.schreibwerkstatt.mobile.ui.components.message
 import ch.schreibwerkstatt.mobile.locator
+import ch.schreibwerkstatt.mobile.ui.components.ConfirmDialog
+import ch.schreibwerkstatt.mobile.ui.components.message
 
 /**
  * Ideen eines Buchs als Liste nach Stufen (offen, in Arbeit; erledigte und verworfene
@@ -99,6 +100,7 @@ fun IdeenListScreen(
     onAdd: (bookId: Long, section: IdeePlace.Page?) -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val vm: IdeenListViewModel = viewModel(factory = IdeenListViewModel.factory(context.locator, bookId, sectionId))
     val state by vm.state.collectAsStateWithLifecycle()
     val boardView by vm.board.collectAsStateWithLifecycle()
@@ -117,7 +119,7 @@ fun IdeenListScreen(
     val queuedMsg = stringResource(R.string.ideen_queued)
     LaunchedEffect(state.message) {
         val text = when (val m = state.message) {
-            is IdeenMsg.LoadError -> loadErrTpl.format(m.error.message(context.resources))
+            is IdeenMsg.LoadError -> loadErrTpl.format(m.error.message(resources))
             is IdeenMsg.EditError -> editErrTpl.format(m.code)
             is IdeenMsg.Stuck -> stuckTpl.format(m.code)
             IdeenMsg.Queued -> queuedMsg
@@ -305,17 +307,12 @@ fun IdeenListScreen(
     }
 
     confirmDiscard?.let { p ->
-        AlertDialog(
-            onDismissRequest = { confirmDiscard = null },
-            text = { Text(stringResource(R.string.ideen_pending_discard_confirm)) },
-            confirmButton = {
-                TextButton(onClick = { vm.discardPending(p.localId); confirmDiscard = null }) {
-                    Text(stringResource(R.string.ideen_pending_discard))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDiscard = null }) { Text(stringResource(R.string.action_cancel)) }
-            },
+        ConfirmDialog(
+            text = stringResource(R.string.ideen_pending_discard_confirm),
+            confirmLabel = stringResource(R.string.ideen_pending_discard),
+            onConfirm = { vm.discardPending(p.localId); confirmDiscard = null },
+            onDismiss = { confirmDiscard = null },
+            destructive = true,
         )
     }
 }
@@ -573,17 +570,12 @@ private fun IdeeEditSheet(
         )
     }
     if (confirmDelete) {
-        AlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            text = { Text(stringResource(R.string.ideen_edit_delete_confirm)) },
-            confirmButton = {
-                TextButton(onClick = { confirmDelete = false; onDelete() }) {
-                    Text(stringResource(R.string.action_delete_ideen), color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDelete = false }) { Text(stringResource(R.string.action_cancel)) }
-            },
+        ConfirmDialog(
+            text = stringResource(R.string.ideen_edit_delete_confirm),
+            confirmLabel = stringResource(R.string.action_delete_ideen),
+            onConfirm = { confirmDelete = false; onDelete() },
+            onDismiss = { confirmDelete = false },
+            destructive = true,
         )
     }
 }

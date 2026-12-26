@@ -1,5 +1,7 @@
 package ch.schreibwerkstatt.mobile.data.repo
 
+import retrofit2.HttpException
+import ch.schreibwerkstatt.mobile.data.net.dto.PageDto
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import ch.schreibwerkstatt.mobile.data.db.AppDatabase
@@ -43,7 +45,7 @@ class SyncEngineTest {
             .allowMainThreadQueries().build()
         api = FakeContentApi()
         val net = FakeNetworkClient(ctx, api)
-        engine = SyncEngine(db, net, SettingsStore(ctx))
+        engine = SyncEngine(db, net)
     }
 
     @After fun tearDown() = db.close()
@@ -161,5 +163,40 @@ class SyncEngineTest {
 
         assertEquals(null, db.pageDao().byId(30))
         assertNotNull(db.pageDao().byId(31)) // Pending-Write hat Vorrang
+    }
+
+    @Test fun `page skipped while open is fetched once the editor is closed`() = runTest {
+        var open = true
+        val engine = SyncEngine(db, FakeNetworkClient(ApplicationProvider.getApplicationContext(), api)) { open }
+        db.pageDao().upsert(PageEntity(id = 40, bookId = bookId, name = "S", html = "<p>alt</p>", updatedAt = "t0", dirty = false))
+        api.syncQueue += SyncResponse(now = "now", pages = listOf(syncPage(40, "<p>neu</p>")), has_more = false)
+        api.pageResponder = { PageDto(id = it, name = "S", html = "<p>neu</p>", updated_at = "t-server") }
+
+        engine.pullBook(bookId, baseUrl).getOrThrow()
+        assertEquals("<p>alt</p>", db.pageDao().byId(40)!!.html)
+
+        // Der Cursor ist weiter: der nächste Pull liefert den Abschnitt nicht mehr mit.
+        open = false
+        engine.pullBook(bookId, baseUrl).getOrThrow()
+        db.pageDao().byId(40)!!.let {
+            assertEquals("<p>neu</p>", it.html)
+            assertEquals("<p>neu</p>", it.baseHtml)
+            assertFalse(it.needsRefresh)
+        }
+    }
+
+    @Test fun `page deleted on the server while open keeps its base and goes later`() = runTest {
+        var open = true
+        val engine = SyncEngine(db, FakeNetworkClient(ApplicationProvider.getApplicationContext(), api)) { open }
+        db.pageDao().upsert(PageEntity(id = 41, bookId = bookId, name = "S", html = "<p>x</p>", updatedAt = "t0", dirty = false))
+        api.syncQueue += SyncResponse(now = "now", deleted = listOf(SyncDeletedDto(page_id = 41)), has_more = false)
+        api.pageResponder = { throw HttpException(FakeContentApi.error<PageDto>(404, "{}")) }
+
+        engine.pullBook(bookId, baseUrl).getOrThrow()
+        assertEquals("t0", db.pageDao().byId(41)!!.updatedAt)
+
+        open = false
+        engine.pullBook(bookId, baseUrl).getOrThrow()
+        assertEquals(null, db.pageDao().byId(41))
     }
 }

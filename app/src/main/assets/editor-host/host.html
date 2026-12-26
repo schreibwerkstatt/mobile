@@ -383,8 +383,19 @@
         // Schliess-Save (EditorBridge.saveBeforeClose): erst melden, wenn der Editor
         // fertig gesichert hat. `handle.save()` wartet auch einen gerade laufenden
         // Save samt Folge-Save ab; ohne gemounteten Editor gibt es nichts zu sichern.
+        // Bundles mit `onSaveFailed` werden dafür richtig abgebaut: Nur `destroy()`
+        // meldet einen gescheiterten letzten Save samt Text (siehe boot), `save()`
+        // hofft auf einen Neuversuch, den es nach dem Schliessen nicht mehr gibt.
         async saveAndSettle(token) {
-          try { await window.__swHandle?.save(); } catch (e) {}
+          const h = window.__swHandle;
+          try {
+            if (h && typeof h.onSaveFailed === 'function') {
+              window.__swHandle = null;
+              await h.destroy();
+            } else {
+              await h?.save();
+            }
+          } catch (e) {}
           try { window.SWHost.saveSettled(String(token)); } catch (e) {}
         },
         // Rechtschreibprüfung an/aus (nativ gesteuert, siehe EditorScreen).
@@ -462,6 +473,8 @@
         if (Number.isFinite(ms) && ms > 0) spell.debounceMs = ms;
         if (!on) { try { spell.ctl?.detach(); } catch (e) {} return; }
         const ctl = await ensureSpellController();
+        // Während des Ladens kann die Prüfung wieder abgeschaltet worden sein.
+        if (!spell.on) return;
         try { ctl?.attach(); } catch (e) {}
       }
 
@@ -622,6 +635,14 @@
           bridge,
         });
         window.__swHandle = handle;
+        // Letzter Save eines verlassenen Abschnitts gescheitert (Bundles ab api 22):
+        // Der Text ist nur noch in diesem Ereignis — unter SEINER Abschnitts-ID an
+        // die native Seite, die ihn dauerhaft ablegt.
+        if (typeof handle.onSaveFailed === 'function') {
+          handle.onSaveFailed((e) => {
+            window.SWHost.saveFailed(JSON.stringify({ pageId: e.pageId, name: e.name, html: e.html }));
+          });
+        }
         // Schreiblinie: Anker-Getter am Host verankern + Puffer setzen, bevor
         // der erste Recenter läuft.
         try { window.__sw.installAnchor(handle.host); } catch (e) {}

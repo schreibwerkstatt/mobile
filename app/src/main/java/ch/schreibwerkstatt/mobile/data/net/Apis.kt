@@ -15,6 +15,7 @@ import ch.schreibwerkstatt.mobile.data.net.dto.IdeenBoardDto
 import ch.schreibwerkstatt.mobile.data.net.dto.IdeeDeleteResponse
 import kotlinx.serialization.json.JsonObject
 import ch.schreibwerkstatt.mobile.data.net.dto.PageDto
+import ch.schreibwerkstatt.mobile.data.net.dto.RestoreRequest
 import ch.schreibwerkstatt.mobile.data.net.dto.RestoreResponse
 import ch.schreibwerkstatt.mobile.data.net.dto.RevisionDetailResponse
 import ch.schreibwerkstatt.mobile.data.net.dto.RevisionListResponse
@@ -103,6 +104,7 @@ interface ContentApi {
     suspend fun restoreRevision(
         @Path("pageId") pageId: Long,
         @Path("revId") revId: Long,
+        @Body body: RestoreRequest,
     ): Response<RestoreResponse>
 }
 

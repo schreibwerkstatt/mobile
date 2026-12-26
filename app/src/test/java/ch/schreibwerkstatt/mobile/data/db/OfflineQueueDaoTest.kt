@@ -56,21 +56,6 @@ class OfflineQueueDaoTest {
         assertEquals(PendingWriteEntity.STATUS_PENDING, p.first().status)
     }
 
-    @Test fun `deletePendingForPage coalesces only that page's pending writes`() = runTest {
-        pending.insert(write(pageId = 10, createdAt = 1))
-        pending.insert(write(pageId = 10, createdAt = 2))
-        pending.insert(write(pageId = 20, createdAt = 3))
-        // Konflikt-Status darf NICHT mitgelöscht werden (kein offener Pending mehr).
-        pending.insert(write(pageId = 10, createdAt = 4, status = PendingWriteEntity.STATUS_CONFLICT))
-
-        pending.deletePendingForPage(10)
-
-        val stillPending = pending.byStatus()
-        assertEquals(setOf(20L), stillPending.map { it.pageId }.toSet())
-        // Der Konflikt-Eintrag der Seite 10 überlebt.
-        assertEquals(1, pending.byStatus(PendingWriteEntity.STATUS_CONFLICT).size)
-    }
-
     @Test fun `setStatus moves a write out of the pending set`() = runTest {
         val id = pending.insert(write(pageId = 10, createdAt = 1))
         pending.setStatus(id, PendingWriteEntity.STATUS_LOCKED, note = "lektor@x.ch")

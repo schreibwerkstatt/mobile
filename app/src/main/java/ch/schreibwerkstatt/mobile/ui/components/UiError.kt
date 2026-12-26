@@ -1,8 +1,8 @@
 package ch.schreibwerkstatt.mobile.ui.components
 
+import androidx.compose.ui.platform.LocalResources
 import android.content.res.Resources
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalContext
 import ch.schreibwerkstatt.mobile.R
 import ch.schreibwerkstatt.mobile.audio.SttError
 import ch.schreibwerkstatt.mobile.audio.SttException
@@ -86,4 +86,4 @@ fun saveRejectionText(res: Resources, code: String?): String = when (code) {
 }
 
 @Composable
-fun UiError.text(): String = message(LocalContext.current.resources)
+fun UiError.text(): String = message(LocalResources.current)

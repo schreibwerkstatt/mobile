@@ -32,6 +32,15 @@
         <item quantity="other">Auf diesem Gerät liegen %d Änderungen, die noch nicht zum bisherigen Server übertragen wurden. Beim Wechsel des Servers gehen sie verloren.</item>
     </plurals>
     <string name="pairing_discard_confirm">Verwerfen und koppeln</string>
+    <string name="pairing_other_token_title">Anderes Zugangstoken</string>
+    <plurals name="pairing_other_token_text">
+        <item quantity="one">Auf diesem Gerät liegt %d Änderung, die noch nicht übertragen wurde. Gehört das neue Token zum selben Konto, wird sie jetzt gesendet. Bei einem anderen Konto geht sie verloren.</item>
+        <item quantity="other">Auf diesem Gerät liegen %d Änderungen, die noch nicht übertragen wurden. Gehört das neue Token zum selben Konto, werden sie jetzt gesendet. Bei einem anderen Konto gehen sie verloren.</item>
+    </plurals>
+    <string name="pairing_other_token_same">Selbes Konto</string>
+    <string name="pairing_other_token_other">Anderes Konto: verwerfen</string>
+    <string name="pairing_error_url_invalid">Das ist keine gültige Server-Adresse.</string>
+    <string name="pairing_error_token_chars">Das Token enthält ungültige Zeichen. Bitte vollständig neu kopieren.</string>
     <string name="pairing_demo_button">Demo ausprobieren</string>
     <string name="pairing_demo_hint">Noch kein eigener Server? Koppelt die App mit der öffentlichen Demo-Instanz. Die Inhalte sind für alle sichtbar und werden regelmässig zurückgesetzt.</string>
     <string name="pairing_error_url_scheme">URL muss mit http:// oder https:// beginnen</string>
@@ -78,7 +87,6 @@
     <string name="settings_theme_dark">Dunkel</string>
 
     <!-- Settings: Sync -->
-    <string name="settings_sync_status">Status</string>
     <string name="settings_sync_online">Online</string>
     <string name="settings_sync_offline">Offline</string>
     <string name="settings_sync_all_synced">Alles synchronisiert</string>
@@ -86,6 +94,7 @@
         <item quantity="one">%d Änderung wartet auf Synchronisierung</item>
         <item quantity="other">%d Änderungen warten auf Synchronisierung</item>
     </plurals>
+    <string name="settings_sync_failed">Synchronisierung fehlgeschlagen: %1$s</string>
     <string name="settings_sync_now">Jetzt synchronisieren</string>
     <string name="settings_sync_running">Synchronisiere…</string>
     <string name="settings_background_sync">Hintergrund-Sync</string>
@@ -187,6 +196,9 @@
     <string name="history_restore_unsynced_title">Nicht synchronisierte Änderungen gehen verloren</string>
     <string name="history_restore_unsynced_message">Die lokalen Änderungen an diesem Abschnitt konnten nicht zum Server übertragen werden (offline, Konflikt oder gesperrt). Beim Wiederherstellen werden sie verworfen.</string>
     <string name="history_restore_anyway">Trotzdem wiederherstellen</string>
+    <string name="history_restore_conflict_title">Abschnitt inzwischen geändert</string>
+    <string name="history_restore_conflict_message_by">Der Abschnitt wurde seit deinem letzten Stand gespeichert (%1$s). Beim Wiederherstellen wird dieser neuere Text ersetzt; er bleibt als Version im Verlauf.</string>
+    <string name="history_restore_conflict_message">Der Abschnitt wurde seit deinem letzten Stand an anderer Stelle gespeichert. Beim Wiederherstellen wird dieser neuere Text ersetzt; er bleibt als Version im Verlauf.</string>
     <string name="history_restore_offline">Wiederherstellen ist nur online möglich.</string>
 
     <!-- Tagebuch / Kalender -->
@@ -334,6 +346,8 @@
     <string name="stt_error_upstream">Der Sprachdienst ist nicht erreichbar.</string>
     <string name="stt_error_no_access">Kein Zugriff auf dieses Buch.</string>
     <!-- Vom Server dauerhaft abgelehnte Änderungen -->
+    <string name="save_unsecured_title">Text nicht gesichert</string>
+    <string name="save_unsecured_text">Deine letzten Änderungen in «%1$s» liessen sich nicht auf dem Gerät speichern. Vielleicht ist der Speicher voll. Schaffe Platz und versuche es erneut. Bis dahin gehen sie verloren, wenn die App beendet wird.</string>
     <string name="editor_msg_rejected">Am Server nicht gespeichert: %1$s Dein Text bleibt auf diesem Gerät.</string>
     <plurals name="sync_rejected">
         <item quantity="one">%d Änderung vom Server abgelehnt – siehe Einstellungen</item>

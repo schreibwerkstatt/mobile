@@ -23,6 +23,7 @@ enum class ThemeMode { SYSTEM, LIGHT, DARK }
  *  - Server-Basis-URL (beim ersten Start abgefragt)
  *  - device_id (stabile Installations-UUID, getrennt vom Auth-Token; für
  *    Konflikt-/Presence-Zuordnung, siehe PUT /content/pages/:id { device_id }).
+ *  - account_email (Konto der letzten Kopplung, nur zum Vergleich beim Neu-Koppeln).
  *  - theme_mode (Hell/Dunkel/System; rein kosmetisch).
  *
  * Das geheime Device-Token liegt NICHT hier, sondern verschlüsselt im
@@ -32,6 +33,7 @@ class SettingsStore(private val context: Context) {
 
     private object Keys {
         val SERVER_URL = stringPreferencesKey("server_base_url")
+        val ACCOUNT = stringPreferencesKey("account_email")
         val DEVICE_ID = stringPreferencesKey("device_id")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val BACKGROUND_SYNC = booleanPreferencesKey("background_sync")
@@ -98,13 +100,27 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[Keys.SERVER_URL] = normalizeBaseUrl(url) }
     }
 
-    /** Stabile Installations-UUID; lazy erzeugt und persistiert. */
+    /** Konto der letzten Kopplung (Adresse aus `/config`); null = der Server nannte keines. */
+    suspend fun account(): String? = context.dataStore.data.first()[Keys.ACCOUNT]
+
+    suspend fun setAccount(email: String?) {
+        context.dataStore.edit { if (email == null) it.remove(Keys.ACCOUNT) else it[Keys.ACCOUNT] = email }
+    }
+
+    /** Server-Basis-URL für einen Request; ohne Kopplung gibt es nichts abzurufen. */
+    suspend fun requireServerBaseUrl(): String =
+        serverBaseUrlOnce() ?: error("Keine Server-URL konfiguriert")
+
+    /**
+     * Stabile Installations-UUID; lazy erzeugt und persistiert. Geprüft und erzeugt wird im
+     * selben `edit`: Zwei gleichzeitige Erstaufrufe (Save und Presence-Ping) bekämen sonst
+     * verschiedene Kennungen.
+     */
     suspend fun deviceId(): String {
-        val existing = context.dataStore.data.map { it[Keys.DEVICE_ID] }.first()
-        if (existing != null) return existing
-        val generated = UUID.randomUUID().toString()
-        context.dataStore.edit { it[Keys.DEVICE_ID] = generated }
-        return generated
+        context.dataStore.data.first()[Keys.DEVICE_ID]?.let { return it }
+        return context.dataStore.edit { prefs ->
+            if (prefs[Keys.DEVICE_ID] == null) prefs[Keys.DEVICE_ID] = UUID.randomUUID().toString()
+        }[Keys.DEVICE_ID]!!
     }
 
     companion object {

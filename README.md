@@ -9,9 +9,9 @@ in Kotlin nachgebaut, sondern zur Laufzeit vom Server geladen.
 Android-Pendant zum macOS-Client `schreibwerkstatt-focuseditor`.
 
 - **applicationId:** `ch.schreibwerkstatt.mobile`
-- **min SDK:** 26 (Android 8) · **target/compile SDK:** 35
+- **min SDK:** 26 (Android 8) · **target/compile SDK:** 36
 - **Stack:** Kotlin, Jetpack Compose, AndroidX WebKit, Retrofit/OkHttp +
-  Kotlinx-Serialization, Room, DataStore + EncryptedSharedPreferences,
+  Kotlinx-Serialization, Room, DataStore + Android-Keystore,
   MediaRecorder
 
 ## Leitprinzip
@@ -46,7 +46,7 @@ dem Server.
   macOS-Client): Der Nutzer erzeugt das Device-Token vorab in der Web-UI
   („Einstellungen → Geräte"), trägt im `PairingScreen` Server-Adresse + Token ein,
   und die App verifiziert es über `GET /config` (hinter dem Auth-Guard). Erst bei
-  Erfolg wird der Token verschlüsselt abgelegt (`EncryptedSharedPreferences`).
+  Erfolg wird der Token verschlüsselt abgelegt (AES-GCM, Schlüssel im Android-Keystore).
   Kein WebView/OIDC-Flow (Google-OIDC im WebView ist unzuverlässig,
   `disallowed_useragent`). Danach: Header `Authorization: Bearer swd_…` auf allen
   Requests. 401 → Token verworfen → zurück zum Pairing.
@@ -67,7 +67,7 @@ dem Server.
 
 ## Build
 
-Voraussetzungen: Android Studio (Ladybug+) oder Android SDK 35 + JDK 17.
+Voraussetzungen: ein aktuelles Android Studio (mit Unterstützung für AGP 9) oder Android SDK 36 + JDK 17 oder neuer.
 
 ```bash
 ./gradlew assembleDebug

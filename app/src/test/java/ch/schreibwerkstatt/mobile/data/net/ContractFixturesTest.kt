@@ -18,6 +18,7 @@ import ch.schreibwerkstatt.mobile.data.net.dto.PageLockedDto
 import ch.schreibwerkstatt.mobile.data.net.dto.ResearchItemDto
 import ch.schreibwerkstatt.mobile.data.net.dto.ResearchScrapeResponse
 import ch.schreibwerkstatt.mobile.data.net.dto.ResearchUrlDto
+import ch.schreibwerkstatt.mobile.data.net.dto.RestoreRequest
 import ch.schreibwerkstatt.mobile.data.net.dto.RestoreResponse
 import ch.schreibwerkstatt.mobile.data.net.dto.RevisionDetailResponse
 import ch.schreibwerkstatt.mobile.data.net.dto.RevisionListResponse
@@ -174,6 +175,27 @@ class ContractFixturesTest {
         assertEquals("replay", decode("push-replay", PageDto.serializer()).save_match)
     }
 
+    @Test fun `replay of a merged push is reported as merged`() {
+        val fx = fixtures.getValue("push-merged-replay")
+        assertEquals(200, fx.status)
+        val page = decode("push-merged-replay", PageDto.serializer())
+        assertEquals("replay", page.save_match)
+        assertEquals(true, page.merged)
+        assertNull(page.last_save_id)
+    }
+
+    @Test fun `restore sends the stamp and reads the conflict`() {
+        val fx = fixtures.getValue("revision-restore-conflict")
+        assertKnown(
+            encode(RestoreRequest.serializer(), RestoreRequest(expected_updated_at = "t")),
+            "RestoreRequest", fx.requestBody,
+        )
+        assertEquals(409, fx.status)
+        val c = decode("revision-restore-conflict", PageConflictDto.serializer())
+        assertEquals("PAGE_CONFLICT", c.error_code)
+        assertNotNull(c.server_updated_at)
+    }
+
     @Test fun `sync-delta carries deletions and a cursor`() {
         val s = decode("sync-delta", SyncResponse.serializer())
         assertFalse(s.deleted.isEmpty())
@@ -191,6 +213,7 @@ class ContractFixturesTest {
         assertTrue(cc.editorApi in ch.schreibwerkstatt.mobile.bundle.BundleManager.SUPPORTED_EDITOR_API)
         assertNotNull(cfg.languagetool)
         assertNotNull(cfg.stt)
+        assertNotNull("config ohne user.email (api ≥ 20)", cfg.user?.email)
     }
 
     @Test fun `revision detail carries its predecessor for the diff`() {
@@ -386,6 +409,7 @@ class ContractFixturesTest {
             "push" to PageDto.serializer(),
             "push-replay" to PageDto.serializer(),
             "push-merged" to PageDto.serializer(),
+            "push-merged-replay" to PageDto.serializer(),
             "rename" to PageDto.serializer(),
             "page-create" to PageDto.serializer(),
             "push-conflict" to PageConflictDto.serializer(),
@@ -394,6 +418,7 @@ class ContractFixturesTest {
             "revisions" to RevisionListResponse.serializer(),
             "revision" to RevisionDetailResponse.serializer(),
             "revision-restore" to RestoreResponse.serializer(),
+            "revision-restore-conflict" to PageConflictDto.serializer(),
             "chapter-create" to ChapterNodeDto.serializer(),
             "research-create" to ResearchItemDto.serializer(),
             "research-create-leer" to ResearchItemDto.serializer(),
@@ -453,6 +478,11 @@ class ContractFixturesTest {
             "idee-create-source" to "Herkunft (`source`) schicken nur Chats und Analysen; die App legt Ideen von Hand an",
             "idee-create-source-duplicate" to "siehe idee-create-source",
             "idee-create-source-invalid" to "siehe idee-create-source",
+            "idee-create-due" to "Fälligkeit (`due_date`) zeigt und setzt die App nicht",
+            "idee-create-due-invalid" to "siehe idee-create-due",
+            "idee-due-set" to "siehe idee-create-due",
+            "idee-due-clear" to "siehe idee-create-due",
+            "idee-due-invalid" to "siehe idee-create-due",
             "page-delete" to "Die App löscht keine Abschnitte",
         )
     }

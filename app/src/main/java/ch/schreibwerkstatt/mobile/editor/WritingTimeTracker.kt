@@ -62,8 +62,15 @@ class WritingTimeTracker(
         val windowEnd = minOf(now, lastActivity + idleMs)
         val deltaMs = windowEnd - countedUpTo
         if (deltaMs <= 0) return 0 // idle: nichts anrechnen
-        countedUpTo = windowEnd
-        return (deltaMs / 1000L).toInt().coerceAtMost(MAX_DELTA_S)
+        val seconds = deltaMs / 1000L
+        if (seconds > MAX_DELTA_S) {
+            countedUpTo = windowEnd
+            return MAX_DELTA_S
+        }
+        // Nur um das Gemeldete vorrücken: der Rest unter einer Sekunde zählt beim nächsten
+        // Ping mit, sonst ginge pro Ping bis zu einer Sekunde verloren.
+        countedUpTo += seconds * 1000L
+        return seconds.toInt()
     }
 
     /** ~alle 15 s: anrechenbare Sekunden ermitteln und (falls > 0) melden. */

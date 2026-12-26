@@ -1,6 +1,7 @@
 package ch.schreibwerkstatt.mobile.ui.research
 
-import android.net.Uri
+import androidx.compose.ui.platform.LocalResources
+import androidx.core.net.toUri
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -90,6 +91,7 @@ fun ResearchListScreen(
     onAdd: (bookId: Long) -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val vm: ResearchListViewModel = viewModel(factory = ResearchListViewModel.factory(context.locator, bookId))
     val items by vm.items.collectAsStateWithLifecycle()
     val truncated by vm.truncated.collectAsStateWithLifecycle()
@@ -110,7 +112,7 @@ fun ResearchListScreen(
     val errorTemplate = stringResource(R.string.research_load_error)
     LaunchedEffect(error) {
         error?.let {
-            snackbarHostState.showSnackbar(errorTemplate.format(it.message(context.resources)))
+            snackbarHostState.showSnackbar(errorTemplate.format(it.message(resources)))
             vm.clearError()
         }
     }
@@ -478,6 +480,7 @@ private fun ResearchRow(item: ResearchItemDto, onClick: () -> Unit) {
 @Composable
 private fun QueuedRow(q: QueuedResearch, onKeep: () -> Unit, onRetry: () -> Unit, onDiscard: () -> Unit) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     Column(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -506,7 +509,7 @@ private fun QueuedRow(q: QueuedResearch, onKeep: () -> Unit, onRetry: () -> Unit
             )
             ResearchOutboxEntity.STATUS_FAILED -> Triple(
                 Icons.Filled.ErrorOutline,
-                rejectionText(context.resources, q.serverNote.orEmpty()),
+                rejectionText(resources, q.serverNote.orEmpty()),
                 true,
             )
             else -> Triple(
@@ -549,7 +552,7 @@ private fun QueuedRow(q: QueuedResearch, onKeep: () -> Unit, onRetry: () -> Unit
  */
 private fun openUrl(context: android.content.Context, url: String): Boolean {
     val normalized = normalizeResearchUrl(url).takeIf { it.isNotEmpty() } ?: return false
-    val uri = runCatching { Uri.parse(normalized) }.getOrNull() ?: return false
+    val uri = runCatching { normalized.toUri() }.getOrNull() ?: return false
     return runCatching {
         CustomTabsIntent.Builder().build().launchUrl(context, uri)
     }.recoverCatching {

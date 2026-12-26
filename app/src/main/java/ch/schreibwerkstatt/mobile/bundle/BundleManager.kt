@@ -1,9 +1,11 @@
 package ch.schreibwerkstatt.mobile.bundle
 
+import ch.schreibwerkstatt.mobile.data.quietly
 import android.content.Context
 import android.util.Log
 import ch.schreibwerkstatt.mobile.data.net.ApiJson
 import ch.schreibwerkstatt.mobile.data.net.AuthInterceptor
+import ch.schreibwerkstatt.mobile.data.net.BaseHttpClient
 import ch.schreibwerkstatt.mobile.data.net.dto.ApiErrorDto
 import ch.schreibwerkstatt.mobile.data.net.dto.BundleManifestDto
 import ch.schreibwerkstatt.mobile.data.prefs.TokenStore
@@ -18,6 +20,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.cancellation.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipInputStream
 
@@ -58,9 +61,8 @@ class BundleManager internal constructor(
     constructor(context: Context, tokenStore: TokenStore) :
         this(context, tokenStore::token, tokenStore::clear)
 
-    private val http: OkHttpClient = OkHttpClient.Builder()
+    private val http: OkHttpClient = BaseHttpClient.newBuilder()
         .addInterceptor(AuthInterceptor(token, onUnauthorized))
-        .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
@@ -171,15 +173,13 @@ class BundleManager internal constructor(
                         updateRequired = false
                         Result.success(isReady())
                     }
-                    resp.code == 409 && isEditorApiUnsupported(resp.body?.string()) -> {
+                    resp.code == 409 && isEditorApiUnsupported(resp.body.string()) -> {
                         // Server-Bundle braucht eine neuere Schale: gecachtes Bundle behalten.
                         Log.w(TAG, "editor-bundle: Server kennt keinen Major aus $SUPPORTED_EDITOR_API (409 EDITOR_API_UNSUPPORTED)")
                         editorApiUnsupported()
                     }
                     resp.isSuccessful -> {
-                        val body = resp.body ?: return@use Result.failure(
-                            IllegalStateException("editor-bundle: leerer Body")
-                        )
+                        val body = resp.body
                         // Erst vollständig in ein Staging-Verzeichnis entpacken und prüfen;
                         // das laufende Bundle bleibt bis zum Tausch unangetastet. Ein
                         // abgerissener Download oder eine Nicht-Zip-Antwort (Captive-Portal)
@@ -216,6 +216,9 @@ class BundleManager internal constructor(
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            workDir.deleteRecursively()
+            throw e
         } catch (e: Exception) {
             workDir.deleteRecursively()
             if (stage) Result.failure(e)
@@ -298,7 +301,7 @@ class BundleManager internal constructor(
      */
     private fun refreshHostPage() {
         if (!bundleDir.exists()) return
-        runCatching { copyHostPage() }
+        quietly { copyHostPage() }
     }
 
     companion object {

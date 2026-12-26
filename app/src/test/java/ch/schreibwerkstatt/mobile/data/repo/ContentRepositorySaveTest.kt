@@ -48,7 +48,7 @@ class ContentRepositorySaveTest {
             .allowMainThreadQueries().build()
         api = FakeContentApi()
         val settings = SettingsStore(ctx).apply { setServerBaseUrl("http://test") }
-        repo = ContentRepository(db, FakeNetworkClient(ctx, api), settings)
+        repo = ContentRepository(db, FakeNetworkClient(ctx, api), settings, java.io.File(ctx.filesDir, "rescue"))
         // Ausgangs-Seite mit bekanntem Server-Stand (Basis für expected_updated_at).
         db.pageDao().upsert(
             PageEntity(id = pageId, bookId = bookId, name = "S", html = "<p>old</p>", updatedAt = "t0", dirty = false)
@@ -347,7 +347,7 @@ class ContentRepositorySaveTest {
                 runBlocking {
                     db.withTransaction {
                         db.pageDao().updateHtml(pageId, "<p>B</p>", "B", dirty = true)
-                        db.pendingWriteDao().deletePendingForPage(pageId)
+                        db.pendingWriteDao().deleteAllForPage(pageId)
                         db.pendingWriteDao().insert(
                             PendingWriteEntity(pageId = pageId, bookId = bookId, html = "<p>B</p>",
                                 deviceId = "d", createdAt = 2, baseUpdatedAt = "t0")
@@ -450,7 +450,7 @@ class ContentRepositorySaveTest {
                 runBlocking {
                     db.withTransaction {
                         db.pageDao().updateHtml(pageId, "<p>B</p>", "B", dirty = true)
-                        db.pendingWriteDao().deletePendingForPage(pageId)
+                        db.pendingWriteDao().deleteAllForPage(pageId)
                         db.pendingWriteDao().insert(
                             PendingWriteEntity(pageId = pageId, bookId = bookId, html = "<p>B</p>",
                                 deviceId = "d", createdAt = 2, baseUpdatedAt = "t0", baseHtml = "<p>old</p>",

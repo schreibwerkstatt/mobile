@@ -3,6 +3,7 @@ package ch.schreibwerkstatt.mobile.data.db
 import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Fts4
+import androidx.room.FtsOptions
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import java.util.UUID
@@ -39,6 +40,13 @@ data class PageEntity(
      * ContentRepository.flushOne). null = unbekannt → kein Server-Merge, 409 wie ohne.
      */
     val baseHtml: String? = null,
+    /**
+     * Der Delta-Pull hat einen neueren Server-Stand (oder die Löschung) ausgelassen, weil
+     * der Abschnitt gerade offen oder dirty war. Der Cursor steht schon dahinter, darum
+     * holt der nächste Pull ihn einzeln nach (siehe SyncEngine).
+     */
+    @ColumnInfo(defaultValue = "0")
+    val needsRefresh: Boolean = false,
 )
 
 /**
@@ -46,8 +54,10 @@ data class PageEntity(
  * lokale Volltextsuche im Seiteninhalt. External-Content-Tabelle: Room hält sie
  * per generierter Trigger automatisch mit `pages` synchron — daher nie direkt
  * beschreiben, nur `pages` mutieren. `rowid` == `pages.id`.
+ *
+ * Tokenizer `unicode61`: Der Default `simple` faltet nur ASCII, «übung» fände «Übung» nicht.
  */
-@Fts4(contentEntity = PageEntity::class)
+@Fts4(contentEntity = PageEntity::class, tokenizer = FtsOptions.TOKENIZER_UNICODE61)
 @Entity(tableName = "pages_fts")
 data class PageFtsEntity(
     val plain: String? = null,

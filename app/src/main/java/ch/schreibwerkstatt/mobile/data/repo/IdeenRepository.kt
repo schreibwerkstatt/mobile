@@ -5,7 +5,8 @@ import androidx.room.withTransaction
 import ch.schreibwerkstatt.mobile.data.db.IdeenCacheEntity
 import ch.schreibwerkstatt.mobile.data.db.PendingIdeaChangeEntity
 import ch.schreibwerkstatt.mobile.data.net.ApiJson
-import ch.schreibwerkstatt.mobile.data.net.isTransientStatus
+import ch.schreibwerkstatt.mobile.data.net.Delivery
+import ch.schreibwerkstatt.mobile.data.net.errorCodeOrStatus
 import ch.schreibwerkstatt.mobile.data.net.withApiErrors
 import ch.schreibwerkstatt.mobile.data.resultOf
 import kotlinx.coroutines.flow.combine
@@ -15,7 +16,6 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import ch.schreibwerkstatt.mobile.data.db.PendingIdeaEntity
 import ch.schreibwerkstatt.mobile.data.net.NetworkClient
-import ch.schreibwerkstatt.mobile.data.net.dto.ApiErrorDto
 import ch.schreibwerkstatt.mobile.data.net.dto.CreateIdeeRequest
 import ch.schreibwerkstatt.mobile.data.net.dto.IdeeDto
 import ch.schreibwerkstatt.mobile.data.net.dto.IdeenBoardDto
@@ -26,7 +26,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import okhttp3.ResponseBody
 import retrofit2.Response
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -67,22 +66,34 @@ class IdeenRepository(
     private val json = ApiJson
     private val flushMutex = Mutex()
 
-    private suspend fun baseUrl(): String =
-        settings.serverBaseUrlOnce() ?: error("Keine Server-URL konfiguriert")
+    /** Zählt bestätigte Anlagen/Änderungen; geschrieben nur unter [flushMutex]. */
+    @Volatile private var cachePatches = 0
 
     // ── Lesen ───────────────────────────────────────────────────────────────
 
     /**
-     * Board frisch laden und als Cache ablegen. Unter dem Sende-Mutex, damit eine
-     * gleichzeitig bestätigte Anlage/Änderung nicht von einem älteren Abruf überschrieben wird.
+     * Board frisch laden und als Cache ablegen. Abgerufen wird ohne den Sende-Mutex, sonst
+     * wartete ein gleichzeitiges Erfassen auf ein langsames Netz. Hat inzwischen eine
+     * bestätigte Anlage/Änderung den Cache gepatcht, ist der Abruf womöglich älter: dann
+     * nochmals laden, beim letzten Versuch unter dem Mutex.
      */
     suspend fun refresh(bookId: Long): Result<IdeenBoardDto> = resultOf {
-        flushMutex.withLock {
-            val board = withApiErrors { net.ideen(baseUrl()).board(bookId) }
-            cacheDao.upsert(IdeenCacheEntity(bookId, json.encodeToString(IdeenBoardDto.serializer(), board), now()))
-            board
+        repeat(REFRESH_ATTEMPTS) {
+            val seen = cachePatches
+            val board = fetchBoard(bookId)
+            val stored = flushMutex.withLock {
+                (cachePatches == seen).also { current -> if (current) storeBoard(bookId, board) }
+            }
+            if (stored) return@resultOf board
         }
+        flushMutex.withLock { fetchBoard(bookId).also { storeBoard(bookId, it) } }
     }
+
+    private suspend fun fetchBoard(bookId: Long): IdeenBoardDto =
+        withApiErrors { net.ideen(settings.requireServerBaseUrl()).board(bookId) }
+
+    private suspend fun storeBoard(bookId: Long, board: IdeenBoardDto) =
+        cacheDao.upsert(IdeenCacheEntity(bookId, json.encodeToString(IdeenBoardDto.serializer(), board), now()))
 
     /**
      * Board aus dem Cache mit den vorgemerkten Änderungen darüber. `null`-Board =
@@ -131,16 +142,20 @@ class IdeenRepository(
     }
 
     /**
-     * Alle vorgemerkten Ideen der Reihe nach senden. Ein Netz-/Serverfehler hält den
-     * Lauf an (die übrigen kämen gerade auch nicht durch), ebenso 401.
+     * Alle vorgemerkten Ideen der Reihe nach senden. Netzfehler und 429 halten den Lauf an
+     * (die übrigen kämen gerade auch nicht durch), ebenso 401. Ein 408/5xx lässt nur diese
+     * Zeile für den Lauf aus: Eine Idee, an der der Server jedes Mal scheitert, darf die
+     * übrigen nicht dauerhaft aufhalten.
      */
     suspend fun flushPending(): FlushOutcome = flushMutex.withLock {
         var sent = 0
+        var skipped = false
         for (idea in dao.byStatus()) {
             when (sendOne(idea.localId)) {
                 is SendOutcome.Sent -> sent++
                 is SendOutcome.Rejected, SendOutcome.Gone -> Unit
-                SendOutcome.Transient -> return@withLock FlushOutcome.RetryLater(sent)
+                SendOutcome.Skipped -> skipped = true
+                SendOutcome.Halted -> return@withLock FlushOutcome.RetryLater(sent)
                 SendOutcome.Unauthorized -> return@withLock FlushOutcome.Unauthorized
             }
         }
@@ -150,11 +165,12 @@ class IdeenRepository(
             when (sendChange(change)) {
                 is SendOutcome.Sent, SendOutcome.Gone -> sent++
                 is SendOutcome.Rejected -> Unit
-                SendOutcome.Transient -> return@withLock FlushOutcome.RetryLater(sent)
+                SendOutcome.Skipped -> skipped = true
+                SendOutcome.Halted -> return@withLock FlushOutcome.RetryLater(sent)
                 SendOutcome.Unauthorized -> return@withLock FlushOutcome.Unauthorized
             }
         }
-        FlushOutcome.Done(sent)
+        if (skipped) FlushOutcome.RetryLater(sent) else FlushOutcome.Done(sent)
     }
 
     /** Hängengebliebene Idee (ggf. mit korrigiertem Text) erneut einreihen und senden. */
@@ -178,7 +194,7 @@ class IdeenRepository(
         return when (val r = flushMutex.withLock { sendOne(localId) }) {
             is SendOutcome.Sent -> CreateIdeaResult.Saved(r.idee)
             is SendOutcome.Rejected -> CreateIdeaResult.Stuck(r.code)
-            SendOutcome.Transient, SendOutcome.Unauthorized, SendOutcome.Gone -> CreateIdeaResult.Queued
+            SendOutcome.Halted, SendOutcome.Skipped, SendOutcome.Unauthorized, SendOutcome.Gone -> CreateIdeaResult.Queued
         }
     }
 
@@ -194,7 +210,7 @@ class IdeenRepository(
         if (idea.status != PendingIdeaEntity.STATUS_PENDING) return SendOutcome.Gone
         repeat(2) { attempt ->
             val resp: Response<IdeeDto> = try {
-                net.ideen(baseUrl()).create(
+                net.ideen(settings.requireServerBaseUrl()).create(
                     idempotencyKey = idea.idempotencyKey,
                     body = CreateIdeeRequest(
                         book_id = idea.bookId,
@@ -209,22 +225,22 @@ class IdeenRepository(
                 // Netz weg (IOException), keine Server-URL, aber auch eine abgerissene oder
                 // fremde Antwort (Captive-Portal-HTML mit 200 → Dekodierfehler): liegen
                 // lassen. Hat der Server doch angelegt, fängt der Idempotency-Key das ab.
-                return SendOutcome.Transient
+                return SendOutcome.Halted
             }
-            val code = resp.code()
-            when {
-                resp.isSuccessful -> {
-                    val body = resp.body() ?: return SendOutcome.Transient
+            when (Delivery.of(resp.code())) {
+                Delivery.ACCEPTED -> {
+                    val body = resp.body() ?: return SendOutcome.Halted
                     db.withTransaction {
                         patchCache(body.book_id) { list -> listOf(body) + list.filter { it.id != body.id } }
                         dao.delete(localId)
                     }
                     return SendOutcome.Sent(body)
                 }
-                code == 401 -> return SendOutcome.Unauthorized
-                isTransientStatus(code) -> return SendOutcome.Transient
-                else -> {
-                    val errorCode = errorCode(resp.errorBody()) ?: "HTTP $code"
+                Delivery.UNAUTHORIZED -> return SendOutcome.Unauthorized
+                Delivery.THROTTLED -> return SendOutcome.Halted
+                Delivery.RETRY_LATER -> return SendOutcome.Skipped
+                Delivery.REJECTED -> {
+                    val errorCode = resp.errorCodeOrStatus()
                     val anchored = idea.pageId != null || idea.chapterId != null
                     if (attempt == 0 && anchored) {
                         // Anker abgewiesen (Abschnitt gelöscht, Buch gewechselt …) →
@@ -238,7 +254,7 @@ class IdeenRepository(
                 }
             }
         }
-        return SendOutcome.Transient // nicht erreichbar
+        return SendOutcome.Halted // nicht erreichbar
     }
 
     // ── Bearbeiten, Stufe, Umziehen, Löschen (offline-fähig) ─────────────────
@@ -341,32 +357,31 @@ class IdeenRepository(
             is SendOutcome.Sent -> ChangeResult.Saved
             SendOutcome.Gone -> ChangeResult.Saved
             is SendOutcome.Rejected -> ChangeResult.Stuck(outcome.code)
-            SendOutcome.Transient, SendOutcome.Unauthorized -> ChangeResult.Queued
+            SendOutcome.Halted, SendOutcome.Skipped, SendOutcome.Unauthorized -> ChangeResult.Queued
         }
     }
 
     /** Eine Änderung senden. Nur unter [flushMutex] aufrufen. */
     private suspend fun sendChange(row: PendingIdeaChangeEntity): SendOutcome {
         if (row.status != PendingIdeaEntity.STATUS_PENDING) return SendOutcome.Gone
-        val api = try {
-            net.ideen(baseUrl())
-        } catch (e: IllegalStateException) {
-            return SendOutcome.Transient
-        }
         val resp: Response<*> = try {
+            val api = net.ideen(settings.requireServerBaseUrl())
             if (row.remove) api.delete(row.ideeId)
             else api.update(row.ideeId, json.parseToJsonElement(row.patch).jsonObject)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            return SendOutcome.Transient
+            return SendOutcome.Halted
         }
-        val code = resp.code()
-        val gone = code == 404
+        val delivery = Delivery.of(resp.code())
+        val errorCode = if (delivery == Delivery.REJECTED) resp.errorCodeOrStatus() else null
+        // Nur der ausdrückliche Code heisst „Idee gibt es nicht mehr". Ein nacktes 404 (falsche
+        // Adresse, Proxy, alter Server) verwürfe sonst Änderung und Idee still.
+        val gone = errorCode == CODE_IDEE_NOT_FOUND
         return when {
-            resp.isSuccessful || gone -> {
+            delivery == Delivery.ACCEPTED || gone -> {
                 val updated = (resp.body() as? IdeeDto).takeIf { !row.remove && !gone }
-                if (!row.remove && !gone && updated == null) return SendOutcome.Transient
+                if (!row.remove && !gone && updated == null) return SendOutcome.Halted
                 db.withTransaction {
                     patchCache(row.bookId) { list ->
                         if (updated != null) list.map { if (it.id == row.ideeId) updated else it }
@@ -376,10 +391,10 @@ class IdeenRepository(
                 }
                 if (updated != null) SendOutcome.Sent(updated) else SendOutcome.Gone
             }
-            code == 401 -> SendOutcome.Unauthorized
-            isTransientStatus(code) -> SendOutcome.Transient
+            delivery == Delivery.UNAUTHORIZED -> SendOutcome.Unauthorized
+            delivery == Delivery.THROTTLED -> SendOutcome.Halted
+            errorCode == null -> SendOutcome.Skipped
             else -> {
-                val errorCode = errorCode(resp.errorBody()) ?: "HTTP $code"
                 changeDao.setStatusIfUnchanged(row.localId, row.patch, row.remove, PendingIdeaEntity.STATUS_STUCK, errorCode)
                 SendOutcome.Rejected(errorCode)
             }
@@ -388,19 +403,20 @@ class IdeenRepository(
 
     /** Bestätigten Stand in den Board-Cache übernehmen (ohne Cache: nichts — der nächste Abruf bringt ihn). */
     private suspend fun patchCache(bookId: Long, change: (List<IdeeDto>) -> List<IdeeDto>) {
+        cachePatches++
         val cache = cacheDao.byBook(bookId) ?: return
         val board = runCatching { json.decodeFromString(IdeenBoardDto.serializer(), cache.json) }.getOrNull() ?: return
         val next = board.copy(ideen = change(board.ideen))
         cacheDao.upsert(cache.copy(json = json.encodeToString(IdeenBoardDto.serializer(), next)))
     }
 
-    private fun errorCode(body: ResponseBody?): String? = body?.use {
-        runCatching { net.jsonParser.decodeFromString(ApiErrorDto.serializer(), it.string()).code }.getOrNull()
-    }
-
     companion object {
         const val CODE_CONTENT_REQ = "CONTENT_REQ"
         const val CODE_CONTENT_TOO_LONG = "CONTENT_TOO_LONG"
+        private const val CODE_IDEE_NOT_FOUND = "IDEE_NOT_FOUND"
+
+        /** Abrufe ohne Mutex, bevor [refresh] einen unter dem Mutex erzwingt. */
+        private const val REFRESH_ATTEMPTS = 2
 
         /**
          * Vorgemerkte Änderungen über die Ideen des Caches legen: PATCH-Felder anwenden,
@@ -504,7 +520,10 @@ sealed interface FlushOutcome {
 private sealed interface SendOutcome {
     data class Sent(val idee: IdeeDto) : SendOutcome
     data class Rejected(val code: String) : SendOutcome
-    data object Transient : SendOutcome
+    /** Netz weg, unlesbare Antwort oder 429: Der Lauf hält an. */
+    data object Halted : SendOutcome
+    /** 408/5xx: nur diese Zeile auslassen. */
+    data object Skipped : SendOutcome
     data object Unauthorized : SendOutcome
     /** Zeile weg oder nicht mehr `pending` (verworfen / parallel erledigt). */
     data object Gone : SendOutcome

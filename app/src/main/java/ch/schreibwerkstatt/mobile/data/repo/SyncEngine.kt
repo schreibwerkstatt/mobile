@@ -4,12 +4,15 @@ import ch.schreibwerkstatt.mobile.data.db.AppDatabase
 import ch.schreibwerkstatt.mobile.data.db.PageEntity
 import ch.schreibwerkstatt.mobile.data.db.PendingWriteEntity
 import ch.schreibwerkstatt.mobile.data.db.SyncCursorEntity
+import ch.schreibwerkstatt.mobile.data.net.ContentApi
 import ch.schreibwerkstatt.mobile.data.net.NetworkClient
-import ch.schreibwerkstatt.mobile.data.prefs.SettingsStore
 import ch.schreibwerkstatt.mobile.data.resultOf
 import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import retrofit2.HttpException
+import java.io.IOException
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Delta-Pull (`GET /content/books/:id/sync`) + Flush der Pending-Write-Queue.
@@ -28,7 +31,6 @@ import kotlinx.coroutines.withContext
 class SyncEngine(
     private val db: AppDatabase,
     private val net: NetworkClient,
-    private val settings: SettingsStore,
     private val isOpenInEditor: (pageId: Long) -> Boolean = { false },
 ) {
     suspend fun pullBook(bookId: Long, baseUrl: suspend () -> String): Result<Unit> = resultOf {
@@ -49,7 +51,7 @@ class SyncEngine(
                 // (Ausserhalb der DB-Transaktion, damit diese kurz bleibt.)
                 val candidates = withContext(Dispatchers.Default) {
                     resp.pages.map { p ->
-                        p.page_id to PageEntity(
+                        PageEntity(
                             id = p.page_id,
                             bookId = bookId,
                             chapterId = p.chapter_id,
@@ -67,17 +69,16 @@ class SyncEngine(
                 // lokaler Save die Seite dirty macht und sonst überschrieben würde.
                 // Lokal-dirty Seiten behalten so garantiert ihren Pending-Write-Vorrang.
                 db.withTransaction {
-                    val fresh = candidates
-                        .filter { (id, _) -> !isOpenInEditor(id) && db.pageDao().byId(id)?.dirty != true }
-                        .map { it.second }
+                    val (held, fresh) = candidates.partition { isHeld(it.id) }
                     if (fresh.isNotEmpty()) db.pageDao().upsertAll(fresh)
+                    // Der Cursor rückt über sie hinweg: vormerken, sonst blieben sie alt, bis
+                    // sie am Server zufällig wieder geändert werden.
+                    val missed = held.filter { db.pageDao().byId(it.id)?.updatedAt != it.updatedAt }
+                    if (missed.isNotEmpty()) db.pageDao().markNeedsRefresh(missed.map { it.id })
                 }
             }
-            // Serverseitige Löschungen nachziehen (idempotent). Lokal-dirty Seiten
-            // bleiben — ihr Pending-Write hat Vorrang (der Flush scheitert dann sichtbar).
-            if (resp.deleted.isNotEmpty()) {
-                db.pageDao().deleteCleanByIds(resp.deleted.map { it.page_id })
-            }
+            // Serverseitige Löschungen nachziehen (idempotent).
+            if (resp.deleted.isNotEmpty()) removeDeleted(resp.deleted.map { it.page_id })
             if (resp.deleted_has_more) deletionsCapped = true
             // Cursor fortschreiben.
             val prevSince = since
@@ -96,8 +97,8 @@ class SyncEngine(
         // `deleted` gedeckelt → vollständiger Abgleich über den Baum: nicht-dirty
         // Seiten, die dort fehlen, sind serverseitig weg.
         if (deletionsCapped) {
-            val keep = collectPages(api.tree(bookId)).map { it.id }
-            if (keep.isNotEmpty()) db.pageDao().deleteCleanMissing(bookId, keep)
+            val keep = collectPages(api.tree(bookId)).mapTo(HashSet()) { it.id }
+            if (keep.isNotEmpty()) removeDeleted(db.pageDao().idsForBook(bookId).filter { it !in keep })
         }
 
         db.syncCursorDao().put(
@@ -108,6 +109,60 @@ class SyncEngine(
                 lastSyncedAt = nowIso,
             )
         )
+        refreshSkipped(api, bookId)
+    }
+
+    /** Zeigt ihn ein Editor oder wartet eine lokale Änderung, fasst der Pull den Abschnitt nicht an. */
+    private suspend fun isHeld(pageId: Long): Boolean =
+        isOpenInEditor(pageId) || db.pageDao().byId(pageId)?.dirty == true
+
+    /**
+     * Am Server gelöschte Abschnitte aus dem Cache nehmen. Ein dirty Abschnitt bleibt (sein
+     * Pending-Write hat Vorrang, der Flush scheitert dann sichtbar), ebenso ein offener: Ohne
+     * Cache-Zeile verlöre der nächste Save seine Basis. Beide prüft [refreshSkipped] später.
+     */
+    private suspend fun removeDeleted(ids: List<Long>) {
+        // In Portionen: SQLite erlaubt vor Android 12 höchstens 999 Variablen pro Abfrage.
+        for (chunk in ids.chunked(SQL_CHUNK)) db.withTransaction {
+            val (held, gone) = chunk.partition { isHeld(it) }
+            db.pageDao().deleteCleanByIds(gone)
+            db.pageDao().markNeedsRefresh(held)
+        }
+    }
+
+    /**
+     * Früher ausgelassene Abschnitte einzeln nachholen, sobald sie weder offen noch dirty
+     * sind. Best effort: Was scheitert, bleibt für den nächsten Pull vorgemerkt.
+     */
+    private suspend fun refreshSkipped(api: ContentApi, bookId: Long) {
+        for (id in db.pageDao().needingRefresh(bookId)) {
+            if (isOpenInEditor(id)) continue
+            val dto = try {
+                api.page(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (e is HttpException && e.code() == 404) removeDeleted(listOf(id))
+                if (e is IOException) return
+                continue
+            }
+            val plain = withContext(Dispatchers.Default) { HtmlText.toPlain(dto.html) }
+            db.withTransaction {
+                val cached = db.pageDao().byId(id)
+                if (cached == null || isHeld(id)) return@withTransaction
+                db.pageDao().upsert(
+                    cached.copy(
+                        chapterId = dto.chapter_id ?: cached.chapterId,
+                        name = dto.name ?: cached.name,
+                        html = dto.html,
+                        plain = plain,
+                        updatedAt = dto.updated_at,
+                        baseHtml = dto.html,
+                        needsRefresh = false,
+                    )
+                )
+            }
+        }
     }
 
     /**
@@ -136,5 +191,7 @@ class SyncEngine(
     private companion object {
         /** Harte Obergrenze an Pull-Seiten pro Buch — Backstop gegen einen fehlerhaften Server. */
         const val MAX_PULL_PAGES = 10_000
+
+        const val SQL_CHUNK = 500
     }
 }

@@ -9,6 +9,7 @@ import ch.schreibwerkstatt.mobile.data.net.dto.ChapterNodeDto
 import ch.schreibwerkstatt.mobile.data.net.dto.CreateChapterRequest
 import ch.schreibwerkstatt.mobile.data.net.dto.CreatePageRequest
 import ch.schreibwerkstatt.mobile.data.net.dto.PageDto
+import ch.schreibwerkstatt.mobile.data.net.dto.RestoreRequest
 import ch.schreibwerkstatt.mobile.data.net.dto.RestoreResponse
 import ch.schreibwerkstatt.mobile.data.net.dto.RevisionDetailResponse
 import ch.schreibwerkstatt.mobile.data.net.dto.RevisionListResponse
@@ -31,6 +32,8 @@ class FakeContentApi : ContentApi {
     /** Sequenz von Sync-Antworten (eine pro Seitenaufruf der Pull-Schleife). */
     val syncQueue: ArrayDeque<SyncResponse> = ArrayDeque()
     var syncCalls: Int = 0; private set
+    /** Gesetzt: sync() scheitert damit. */
+    var syncFailure: Exception? = null
     val sinceArgs: MutableList<String?> = mutableListOf()
     val sinceIdArgs: MutableList<Long?> = mutableListOf()
 
@@ -53,6 +56,7 @@ class FakeContentApi : ContentApi {
 
     override suspend fun sync(bookId: Long, since: String?, sinceId: Long?, limit: Int): SyncResponse {
         syncCalls++
+        syncFailure?.let { throw it }
         sinceArgs += since
         sinceIdArgs += sinceId
         return syncQueue.removeFirstOrNull() ?: SyncResponse(now = "now", pages = emptyList(), has_more = false)
@@ -89,8 +93,12 @@ class FakeContentApi : ContentApi {
     /** Antwort auf restoreRevision; per Test gesetzt. */
     var restoreResponder: (Long, Long) -> Response<RestoreResponse> = { _, _ -> throw NotImplementedError() }
 
-    override suspend fun restoreRevision(pageId: Long, revId: Long): Response<RestoreResponse> =
-        restoreResponder(pageId, revId)
+    val restoreRequests: MutableList<RestoreRequest> = mutableListOf()
+
+    override suspend fun restoreRevision(pageId: Long, revId: Long, body: RestoreRequest): Response<RestoreResponse> {
+        restoreRequests += body
+        return restoreResponder(pageId, revId)
+    }
 
     companion object {
         private val JSON = "application/json".toMediaType()

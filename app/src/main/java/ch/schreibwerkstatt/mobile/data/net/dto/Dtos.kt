@@ -182,6 +182,16 @@ data class RevisionDetailResponse(
     val prev: RevisionDto? = null,
 )
 
+/**
+ * Zurücksetzen auf eine Revision (`…/restore`, ab api 17). Ist [expected_updated_at]
+ * veraltet, antwortet der Server `409 PAGE_CONFLICT` ([PageConflictDto]) und schreibt
+ * nichts; ohne Stempel überschreibt er.
+ */
+@Serializable
+data class RestoreRequest(
+    val expected_updated_at: String? = null,
+)
+
 /** Antwort auf das Zurücksetzen (`…/restore`). */
 @Serializable
 data class RestoreResponse(
@@ -323,7 +333,12 @@ data class ConfigDto(
     val languagetool: LanguageToolConfigDto? = null,
     /** Vertragsstand des Servers (`contract/version.json`); null = Server älter als api 1. */
     val clientContract: ClientContractDto? = null,
+    /** Konto, zu dem das Token gehört (zugesagt ab api 20). */
+    val user: ConfigUserDto? = null,
 )
+
+@Serializable
+data class ConfigUserDto(val email: String? = null)
 
 /** `api` = REST-Revision (Feature-Erkennung per `api >= n`), `editorApi` = Bundle-Major. */
 @Serializable

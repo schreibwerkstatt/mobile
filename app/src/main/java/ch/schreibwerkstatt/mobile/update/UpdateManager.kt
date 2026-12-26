@@ -2,8 +2,8 @@ package ch.schreibwerkstatt.mobile.update
 
 import android.content.Context
 import android.content.Intent
+import androidx.core.net.toUri
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
@@ -15,6 +15,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import ch.schreibwerkstatt.mobile.data.net.BaseHttpClient
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -58,8 +59,7 @@ class UpdateManager(
     @Volatile private var job: Job? = null
 
     private val http: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
+        BaseHttpClient.newBuilder()
             .readTimeout(60, TimeUnit.SECONDS)
             .build()
     }
@@ -126,7 +126,7 @@ class UpdateManager(
         val request = Request.Builder().url(release.apkUrl).get().build()
         http.newCall(request).execute().use { resp ->
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
-            val body = resp.body ?: error("Leere Antwort")
+            val body = resp.body
             val total = if (release.apkSizeBytes > 0) release.apkSizeBytes else body.contentLength()
             var downloaded = 0L
             body.byteStream().use { input ->
@@ -229,7 +229,7 @@ class UpdateManager(
     fun openInstallPermissionSettings() {
         val intent = Intent(
             Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-            Uri.parse("package:${appContext.packageName}"),
+            "package:${appContext.packageName}".toUri(),
         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         appContext.startActivity(intent)
     }

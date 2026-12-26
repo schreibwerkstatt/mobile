@@ -1,15 +1,11 @@
 package ch.schreibwerkstatt.mobile.ui.editor
 
-import android.Manifest
 import android.app.Activity
 import android.content.Context
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -56,10 +52,10 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,8 +70,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -88,6 +82,7 @@ import ch.schreibwerkstatt.mobile.ui.components.SkeletonParagraphs
 import ch.schreibwerkstatt.mobile.ui.components.SyncStatusBar
 import ch.schreibwerkstatt.mobile.ui.components.message
 import ch.schreibwerkstatt.mobile.ui.components.pageFlipGestures
+import ch.schreibwerkstatt.mobile.ui.components.rememberMicPermissionGate
 import ch.schreibwerkstatt.mobile.ui.components.saveRejectionText
 import ch.schreibwerkstatt.mobile.ui.theme.LocalAppDarkTheme
 import kotlin.math.abs
@@ -112,6 +107,7 @@ fun EditorScreen(
     val darkTheme = LocalAppDarkTheme.current
     val vm: EditorViewModel = viewModel(factory = EditorViewModel.factory(context.locator, bookId, pageId))
     val state by vm.state.collectAsStateWithLifecycle()
+    val dictation by vm.dictationState.collectAsStateWithLifecycle()
     val coordinator = remember(context) { context.locator.syncCoordinator }
     val online by coordinator.online.collectAsStateWithLifecycle()
     val pendingCount by coordinator.pendingCount.collectAsStateWithLifecycle()
@@ -134,7 +130,7 @@ fun EditorScreen(
     // und schickt ihn an host.html (`window.__sw.setTypewriterAnchor`).
     val density = LocalDensity.current
     val imeTargetPx = WindowInsets.imeAnimationTarget.getBottom(density)
-    var typewriterAnchor by remember { mutableStateOf(0.5f) }
+    var typewriterAnchor by remember { mutableFloatStateOf(0.5f) }
     LaunchedEffect(state.editorReady, typewriterAnchor) {
         if (!state.editorReady) return@LaunchedEffect
         evalJs("window.__sw && window.__sw.setTypewriterAnchor($typewriterAnchor);")
@@ -142,10 +138,6 @@ fun EditorScreen(
 
     val micDeniedMsg = stringResource(R.string.editor_mic_denied)
     val activity = context as? Activity
-    // Dialoge der Mikrofon-Berechtigung (Diktat): Begründung vor erneuter Anfrage,
-    // bzw. Hinweis auf die App-Einstellungen bei dauerhafter Ablehnung.
-    var showMicRationale by rememberSaveable { mutableStateOf(false) }
-    var showMicBlocked by rememberSaveable { mutableStateOf(false) }
 
     // Generation der WebView: hochgezählt, wenn sie neu aufgebaut werden muss
     // (Renderer-Absturz, „Erneut versuchen" nach Boot-Fehler). Teil des `key()`
@@ -153,8 +145,6 @@ fun EditorScreen(
     var webViewGeneration by remember { mutableIntStateOf(0) }
     // App-Sprache für `<html lang>` in host.html (über die Bridge).
     val uiLanguage = LocalConfiguration.current.locales[0].toLanguageTag()
-
-    val startDictation = { vm.toggleDictation() }
 
     // Diktat-Text geht an DIESE WebView; nach Rotation registriert die neue Komposition
     // ihr eigenes Ziel (das VM puffert dazwischen, siehe EditorViewModel.attachTextSink).
@@ -178,31 +168,10 @@ fun EditorScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
         evalJs("window.__sw && window.__sw.save();")
     }
-    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        when {
-            granted -> startDictation()
-            // Nach der Anfrage keine Begründung mehr erlaubt → dauerhaft abgelehnt
-            // („Nicht mehr fragen"): zu den App-Einstellungen leiten.
-            activity != null && !ActivityCompat.shouldShowRequestPermissionRationale(
-                activity, Manifest.permission.RECORD_AUDIO
-            ) -> showMicBlocked = true
-            else -> vm.notify(micDeniedMsg)
-        }
-    }
-    // Berechtigungs-Gate für den Diktat-Start: erteilt → direkt; vorher abgelehnt
-    // (Begründung erlaubt) → Begründung zeigen; sonst direkt anfragen.
-    val requestDictation = {
-        val granted = ContextCompat.checkSelfPermission(
-            context, Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-        when {
-            granted -> startDictation()
-            activity != null && ActivityCompat.shouldShowRequestPermissionRationale(
-                activity, Manifest.permission.RECORD_AUDIO
-            ) -> showMicRationale = true
-            else -> micPermission.launch(Manifest.permission.RECORD_AUDIO)
-        }
-    }
+    val requestDictation = rememberMicPermissionGate(
+        onGranted = vm::toggleDictation,
+        onDenied = { vm.notify(micDeniedMsg) },
+    )
 
     // Rechtschreibprüfung im WebView an-/abschalten. Erst wenn der Editor gemountet
     // ist (`onReady`), existiert das contenteditable, an das der Controller andockt —
@@ -240,7 +209,7 @@ fun EditorScreen(
                 actions = {
                     // Dauerhafter Hinweis bei ungelöstem Konflikt: öffnet den Dialog erneut,
                     // auch wenn er einmal weggetippt wurde (sonst klebt der lokale Stand).
-                    if (state.hasOpenConflict) {
+                    if (state.conflict != null) {
                         IconButton(onClick = vm::reopenConflict) {
                             Icon(
                                 Icons.Filled.SyncProblem,
@@ -292,7 +261,7 @@ fun EditorScreen(
         floatingActionButton = {
             if (state.sttEnabled) {
                 FloatingActionButton(onClick = {
-                    if (state.transcribing) return@FloatingActionButton
+                    if (dictation.transcribing) return@FloatingActionButton
                     // Taktiles Feedback beim Diktat-Start/Stop, da der Schnitt sonst stumm bleibt.
                     vibrateTick(context)
                     // Berechtigung prüfen → ggf. Begründung/Anfrage; bei Erfolg toggelt der
@@ -300,14 +269,14 @@ fun EditorScreen(
                     requestDictation()
                 }) {
                     when {
-                        state.transcribing -> {
+                        dictation.transcribing -> {
                             val transcribingLabel = stringResource(R.string.editor_transcribing)
                             CircularProgressIndicator(
                                 strokeWidth = 2.dp,
                                 modifier = Modifier.semantics { contentDescription = transcribingLabel },
                             )
                         }
-                        state.recording -> Icon(Icons.Filled.Stop, contentDescription = stringResource(R.string.editor_stop))
+                        dictation.recording -> Icon(Icons.Filled.Stop, contentDescription = stringResource(R.string.editor_stop))
                         else -> Icon(Icons.Filled.Mic, contentDescription = stringResource(R.string.editor_dictate))
                     }
                 }
@@ -476,9 +445,9 @@ fun EditorScreen(
             // Native Diktat-Statusleiste: pulsende Pegel-Anzeige + Label, animiert
             // ein-/ausgeblendet. Antippen beendet die Aufnahme (wie der FAB).
             DictationStatusBar(
-                recording = state.recording,
-                transcribing = state.transcribing,
-                level = state.level,
+                recording = dictation.recording,
+                transcribing = dictation.transcribing,
+                level = dictation.level,
                 onStop = {
                     vibrateTick(context)
                     vm.toggleDictation()
@@ -492,10 +461,9 @@ fun EditorScreen(
     }
 
     // Konflikt (409): beide Fassungen vergleichen, dann bewusst wählen, welche bleibt.
-    state.conflict?.let { c ->
+    state.conflict?.takeIf { it.dialogOpen }?.let { c ->
         ConflictDialog(
             conflict = c,
-            state = state,
             onDismiss = vm::dismissConflict,
             onRetryPreview = vm::retryConflictPreview,
             onKeepLocal = vm::resolveConflictWithLocal,
@@ -508,17 +476,6 @@ fun EditorScreen(
             },
         )
     }
-
-    if (showMicRationale) {
-        MicRationaleDialog(
-            onDismiss = { showMicRationale = false },
-            onRequest = {
-                showMicRationale = false
-                micPermission.launch(Manifest.permission.RECORD_AUDIO)
-            },
-        )
-    }
-    if (showMicBlocked) MicBlockedDialog(onDismiss = { showMicBlocked = false })
 
     // Beim Verlassen (Back, History, Wisch-Navigation). Den Schliess-Save samt
     // destroy() der WebView erledigt `onClose` der WebView selbst (AndroidView-

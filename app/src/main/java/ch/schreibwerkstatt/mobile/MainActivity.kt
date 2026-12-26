@@ -47,7 +47,7 @@ class MainActivity : ComponentActivity() {
         ideaLaunch = if (savedInstanceState == null) {
             parseIdeaLaunch(intent)
         } else {
-            savedInstanceState.getString(STATE_IDEA)?.let { IdeaLaunch(it) }
+            savedInstanceState.getStringArray(STATE_IDEA)?.let { (id, text) -> IdeaLaunch(text, id) }
         }
         val serviceLocator = locator
         setContent {
@@ -75,7 +75,7 @@ class MainActivity : ComponentActivity() {
                     // Nur den eigenen Share leeren — ein inzwischen neuer bleibt stehen.
                     onSharedConsumed = { id -> if (sharedResearch?.id == id) sharedResearch = null },
                     ideaLaunch = ideaLaunch,
-                    onIdeaLaunchConsumed = { ideaLaunch = null },
+                    onIdeaLaunchConsumed = { id -> if (ideaLaunch?.id == id) ideaLaunch = null },
                 )
             }
         }
@@ -86,7 +86,7 @@ class MainActivity : ComponentActivity() {
         sharedResearch?.let {
             outState.putStringArray(STATE_SHARED, it.toArray())
         }
-        ideaLaunch?.let { outState.putString(STATE_IDEA, it.text) }
+        ideaLaunch?.let { outState.putStringArray(STATE_IDEA, arrayOf(it.id, it.text)) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -102,7 +102,7 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         const val STATE_SHARED = "shared_research_v2"
-        const val STATE_IDEA = "idea_launch"
+        const val STATE_IDEA = "idea_launch_v2"
         // Navigationsleisten-Scrims wie die Defaults von enableEdgeToEdge().
         val LIGHT_SCRIM = Color.argb(0xe6, 0xFF, 0xFF, 0xFF)
         val DARK_SCRIM = Color.argb(0x80, 0x1b, 0x1b, 0x1b)

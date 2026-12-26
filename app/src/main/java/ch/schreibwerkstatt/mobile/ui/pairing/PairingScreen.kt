@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -38,8 +39,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -54,6 +55,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import ch.schreibwerkstatt.mobile.R
 import ch.schreibwerkstatt.mobile.locator
+import ch.schreibwerkstatt.mobile.ui.components.ConfirmDialog
 
 /**
  * Manuelles Pairing: Server-Adresse + ein am Server vorab erzeugtes Device-Token
@@ -82,21 +84,7 @@ fun PairingScreen(onPaired: () -> Unit) {
         vm.couple()
     }
 
-    state.confirmDiscard?.let { n ->
-        AlertDialog(
-            onDismissRequest = vm::dismissDiscard,
-            title = { Text(stringResource(R.string.pairing_discard_title)) },
-            text = { Text(pluralStringResource(R.plurals.pairing_discard_text, n, n)) },
-            confirmButton = {
-                TextButton(onClick = { vm.couple(discardConfirmed = true) }) {
-                    Text(stringResource(R.string.pairing_discard_confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = vm::dismissDiscard) { Text(stringResource(R.string.action_cancel)) }
-            },
-        )
-    }
+    state.question?.let { PairingQuestionDialog(it, onAnswer = vm::couple, onDismiss = vm::dismissQuestion) }
 
     Scaffold(topBar = { TopAppBar(title = { Text(stringResource(R.string.pairing_title)) }) }) { padding ->
         Column(
@@ -198,11 +186,50 @@ fun PairingScreen(onPaired: () -> Unit) {
     }
 }
 
+/** Was mit den noch nicht übertragenen Änderungen geschehen soll. */
+@Composable
+private fun PairingQuestionDialog(
+    question: PairingQuestion,
+    onAnswer: (LocalChanges) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val n = question.unsynced
+    when (question) {
+        is PairingQuestion.OtherServer -> ConfirmDialog(
+            title = stringResource(R.string.pairing_discard_title),
+            text = pluralStringResource(R.plurals.pairing_discard_text, n, n),
+            confirmLabel = stringResource(R.string.pairing_discard_confirm),
+            onConfirm = { onAnswer(LocalChanges.DISCARD) },
+            onDismiss = onDismiss,
+            destructive = true,
+        )
+        is PairingQuestion.OtherToken -> AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text(stringResource(R.string.pairing_other_token_title)) },
+            text = { Text(pluralStringResource(R.plurals.pairing_other_token_text, n, n)) },
+            confirmButton = {
+                TextButton(onClick = { onAnswer(LocalChanges.KEEP) }) {
+                    Text(stringResource(R.string.pairing_other_token_same))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
+                TextButton(
+                    onClick = { onAnswer(LocalChanges.DISCARD) },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) { Text(stringResource(R.string.pairing_other_token_other)) }
+            },
+        )
+    }
+}
+
 /** Löst den lokalisierbaren [PairingError]-Typ in den anzuzeigenden Text auf. */
 @Composable
 private fun pairingErrorText(error: PairingError): String = when (error) {
     PairingError.UrlScheme -> stringResource(R.string.pairing_error_url_scheme)
     is PairingError.TokenPrefix -> stringResource(R.string.pairing_error_prefix, error.prefix)
     PairingError.Unauthorized -> stringResource(R.string.pairing_error_invalid)
+    PairingError.UrlInvalid -> stringResource(R.string.pairing_error_url_invalid)
+    PairingError.TokenInvalid -> stringResource(R.string.pairing_error_token_chars)
     is PairingError.Unreachable -> stringResource(R.string.pairing_error_unreachable, error.detail)
 }

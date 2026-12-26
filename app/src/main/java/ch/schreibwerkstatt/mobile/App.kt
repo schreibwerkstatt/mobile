@@ -21,7 +21,9 @@ import ch.schreibwerkstatt.mobile.update.UpdateManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
+import java.io.File
 
 /**
  * Schlanker manueller DI-Container. Hält die App-weiten Singletons; ViewModels
@@ -38,7 +40,9 @@ class ServiceLocator(context: Context) {
     val tokenStore: TokenStore by lazy { TokenStore(appContext) }
     val network: NetworkClient by lazy { NetworkClient(tokenStore, debug = BuildConfig.DEBUG) }
     val db: AppDatabase by lazy { AppDatabase.get(appContext) }
-    val repository: ContentRepository by lazy { ContentRepository(db, network, settings) }
+    val repository: ContentRepository by lazy {
+        ContentRepository(db, network, settings, rescueDir = File(appContext.filesDir, "save-rescue"))
+    }
     val researchOutbox: ResearchOutbox by lazy {
         ResearchOutbox(db, network, settings, scheduleBackground = { CaptureFlushWorker.enqueue(appContext) })
     }
@@ -78,11 +82,14 @@ class App : Application() {
         locator = ServiceLocator(this)
         // Auto-Flush der Pending-Write-Queue bei (wiederhergestellter) Verbindung.
         locator.syncCoordinator.start()
-        // Liegen gebliebenes Erfasstes (App vor dem Nachversand beendet, Token erneuert …)
-        // nachsenden lassen, sobald Netz da ist.
+        // Liegen gebliebenes Erfasstes (App vor dem Nachversand beendet …) nachsenden lassen,
+        // sobald Netz da ist — beim Start und nach jedem Neu-Koppeln: Ohne Token beendet
+        // sich der Worker, ohne sich neu einzuplanen.
         locator.applicationScope.launch {
-            if (locator.ideenRepository.hasPending() || locator.researchOutbox.hasPending()) {
-                CaptureFlushWorker.enqueue(this@App)
+            locator.tokenStore.isPaired.filter { it }.collect {
+                if (locator.ideenRepository.hasPending() || locator.researchOutbox.hasPending()) {
+                    CaptureFlushWorker.enqueue(this@App)
+                }
             }
         }
     }

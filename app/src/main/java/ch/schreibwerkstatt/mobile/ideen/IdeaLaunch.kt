@@ -1,13 +1,18 @@
 package ch.schreibwerkstatt.mobile.ideen
 
 import android.content.Intent
+import java.util.UUID
 
 /**
  * Systemweiter Einstieg ins Schnell-Erfassen einer Idee: App-Shortcut, Schnell-
  * einstellungs-Kachel oder „Teilen → Als Idee". [text] ist die Vorbelegung (nur beim
  * Teilen nicht leer). Das Buch wählt der Capture-Screen selbst (zuletzt benutztes).
  */
-data class IdeaLaunch(val text: String)
+data class IdeaLaunch(
+    val text: String,
+    /** Unterscheidet Einstiege, damit jeder geteilte Text sein eigenes Formular bekommt. */
+    val id: String = UUID.randomUUID().toString(),
+)
 
 const val ACTION_NEW_IDEA = "ch.schreibwerkstatt.mobile.action.NEW_IDEA"
 private const val SHARE_ALIAS_SUFFIX = ".ShareAsIdea"

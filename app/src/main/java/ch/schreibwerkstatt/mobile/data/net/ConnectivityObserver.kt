@@ -1,5 +1,6 @@
 package ch.schreibwerkstatt.mobile.data.net
 
+import ch.schreibwerkstatt.mobile.data.quietly
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
@@ -28,7 +29,7 @@ class ConnectivityObserver(context: Context) {
         }
         trySend(isCurrentlyOnline())
         cm?.registerDefaultNetworkCallback(callback)
-        awaitClose { runCatching { cm?.unregisterNetworkCallback(callback) } }
+        awaitClose { quietly { cm?.unregisterNetworkCallback(callback) } }
     }.distinctUntilChanged()
 
     fun isCurrentlyOnline(): Boolean {

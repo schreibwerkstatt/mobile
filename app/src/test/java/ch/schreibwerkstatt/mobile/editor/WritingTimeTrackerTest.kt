@@ -69,4 +69,10 @@ class WritingTimeTrackerTest {
         t.tick()
         assertEquals(listOf(3600), sent)
     }
+
+    @Test fun `Bruchteile einer Sekunde gehen zwischen zwei Pings nicht verloren`() = runTest {
+        val t = tracker()
+        repeat(4) { clock += 1_750; t.notifyActivity(); t.tick() }
+        assertEquals(7, sent.sum())
+    }
 }

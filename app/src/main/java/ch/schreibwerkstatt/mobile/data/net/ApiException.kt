@@ -1,6 +1,7 @@
 package ch.schreibwerkstatt.mobile.data.net
 
 import ch.schreibwerkstatt.mobile.data.net.dto.ApiErrorDto
+import kotlinx.serialization.DeserializationStrategy
 import okhttp3.ResponseBody
 import retrofit2.HttpException
 import retrofit2.Response
@@ -23,9 +24,12 @@ class ApiException(
 }
 
 /** Fehler-Body als [ApiErrorDto]; null, wenn leer oder kein JSON. */
-fun parseApiError(body: ResponseBody?): ApiErrorDto? =
+fun parseApiError(body: ResponseBody?): ApiErrorDto? = parseErrorBody(body, ApiErrorDto.serializer())
+
+/** Fehler-Body in der Form, die [serializer] beschreibt; null, wenn leer oder kein JSON. */
+fun <T> parseErrorBody(body: ResponseBody?, serializer: DeserializationStrategy<T>): T? =
     runCatching { body?.string() }.getOrNull()?.takeIf { it.isNotBlank() }?.let {
-        runCatching { ApiJson.decodeFromString(ApiErrorDto.serializer(), it) }.getOrNull()
+        runCatching { ApiJson.decodeFromString(serializer, it) }.getOrNull()
     }
 
 /** Netzaufruf mit Lese-Antwort: [HttpException] wird zu [ApiException] mit `error_code`. */

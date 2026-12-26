@@ -45,7 +45,7 @@ class ContentRepositoryTreeCacheTest {
             .allowMainThreadQueries().build()
         api = FakeContentApi()
         val settings = SettingsStore(ctx).apply { setServerBaseUrl("http://test") }
-        repo = ContentRepository(db, FakeNetworkClient(ctx, api), settings)
+        repo = ContentRepository(db, FakeNetworkClient(ctx, api), settings, java.io.File(ctx.filesDir, "rescue"))
     }
 
     @After fun tearDown() = db.close()

@@ -22,7 +22,7 @@ import java.util.UUID
         PendingIdeaChangeEntity::class,
         IdeenCacheEntity::class,
     ],
-    version = 8,
+    version = 9,
     exportSchema = true,
 )
 @TypeConverters(Converters::class)
@@ -55,7 +55,7 @@ abstract class AppDatabase : RoomDatabase() {
                     // exportiert unter app/schemas/ → mit MigrationTestHelper testbar).
                     // Nur ein Downgrade (Dev/Rollback) darf destruktiv neu aufsetzen.
                     .addMigrations(*ALL_MIGRATIONS)
-                    .fallbackToDestructiveMigrationOnDowngrade()
+                    .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                     .build().also { instance = it }
             }
     }
@@ -163,5 +163,22 @@ val MIGRATION_7_8 = object : Migration(7, 8) {
     }
 }
 
+/**
+ * 8 → 9: Suchindex mit `unicode61` neu aufbauen (Umlaute unabhängig von der Schreibweise) und
+ * `needsRefresh` an den Abschnitten. Die Sync-Trigger des Index legt Room selbst wieder an.
+ */
+val MIGRATION_8_9 = object : Migration(8, 9) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE pages ADD COLUMN needsRefresh INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("DROP TABLE IF EXISTS pages_fts")
+        db.execSQL(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS `pages_fts` USING FTS4(" +
+                "`plain` TEXT, tokenize=unicode61, content=`pages`)"
+        )
+        db.execSQL("INSERT INTO pages_fts(pages_fts) VALUES('rebuild')")
+    }
+}
+
 /** Alle Migrationen in Reihenfolge — App und MigrationTest nutzen dieselbe Liste. */
-val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+val ALL_MIGRATIONS: Array<Migration> =
+    arrayOf(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)

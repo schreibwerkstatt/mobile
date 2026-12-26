@@ -15,7 +15,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -53,14 +54,15 @@ class EditorBridgeSaveTest {
         val settings = SettingsStore(ctx).apply { setServerBaseUrl("http://test") }
         db.pageDao().upsert(PageEntity(id = 10, bookId = 1, name = "S", html = "<p>old</p>", updatedAt = "t0", dirty = false))
         bridge = EditorBridge(
-            repo = ContentRepository(db, FakeNetworkClient(ctx, api), settings),
+            repo = ContentRepository(db, FakeNetworkClient(ctx, api), settings, java.io.File(ctx.filesDir, "rescue")),
             scope = scope, saveScope = scope, pageId = 10, bookId = 1,
             evalJs = { js.put(it) }, onEvent = { events.put(it) }, darkTheme = false,
         )
     }
 
     @After fun tearDown() {
-        scope.cancel()
+        // Abwarten: Ein noch laufender DB-Zugriff scheiterte sonst an der geschlossenen Datenbank.
+        runBlocking { scope.coroutineContext.job.cancelAndJoin() }
         db.close()
     }
 
@@ -96,5 +98,11 @@ class EditorBridgeSaveTest {
         bridge.saveSettled(token)
 
         withTimeout(2_000) { closing.await() }
+    }
+
+    @Test fun `successful save is reported so an old conflict can be cleared`() {
+        api.savePageResponder = { req -> Response.success(PageDto(id = 10, html = req.html, updated_at = "t1")) }
+        bridge.savePage("r1", """{"html":"<p>neu</p>"}""")
+        assertEquals(EditorEvent.Saved, events.poll(5, TimeUnit.SECONDS))
     }
 }

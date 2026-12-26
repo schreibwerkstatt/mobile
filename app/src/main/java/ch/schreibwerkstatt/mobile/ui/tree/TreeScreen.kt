@@ -367,6 +367,8 @@ private fun SwipeablePageRow(
     val currentOnOpenHistory by rememberUpdatedState(onOpenHistory)
     // confirmValueChange braucht den eigenen State (Offset), der erst danach existiert.
     val stateRef = remember { arrayOfNulls<SwipeToDismissBoxState>(1) }
+    // Abgekündigt ohne Ersatz; die Zeile soll nie wegwischen, nur beim Loslassen reagieren.
+    @Suppress("DEPRECATION")
     val dismissState = rememberSwipeToDismissBoxState(
         confirmValueChange = { value ->
             if (value == SwipeToDismissBoxValue.EndToStart) {

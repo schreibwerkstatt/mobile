@@ -44,7 +44,7 @@ class ContentRepositoryRestoreTest {
             .allowMainThreadQueries().build()
         api = FakeContentApi()
         val settings = SettingsStore(ctx).apply { setServerBaseUrl("http://test") }
-        repo = ContentRepository(db, FakeNetworkClient(ctx, api), settings)
+        repo = ContentRepository(db, FakeNetworkClient(ctx, api), settings, java.io.File(ctx.filesDir, "rescue"))
         db.pageDao().upsert(
             PageEntity(id = pageId, bookId = bookId, name = "S", html = "<p>old</p>", updatedAt = "t0", dirty = false)
         )
@@ -98,7 +98,7 @@ class ContentRepositoryRestoreTest {
         api.restoreResponder = { _, _ -> Response.success(RestoreResponse(ok = true, restored_from = 5)) }
         api.pageResponder = { PageDto(id = it, name = "S", html = "<p>restored</p>", updated_at = "t2") }
 
-        val page = repo.restoreRevision(pageId, 5, bookId).getOrThrow()
+        val page = repo.restoreRevision(pageId, 5).getOrThrow()
 
         assertEquals("<p>restored</p>", page.html)
         assertFalse(page.dirty)
@@ -109,9 +109,76 @@ class ContentRepositoryRestoreTest {
         queueOfflineSave()
         api.restoreResponder = { _, _ -> FakeContentApi.error(423, """{"error_code":"PAGE_LOCKED"}""") }
 
-        val err = repo.restoreRevision(pageId, 5, bookId).exceptionOrNull()
+        val err = repo.restoreRevision(pageId, 5).exceptionOrNull()
 
         assertEquals(423, (err as HttpException).code())
         assertTrue(repo.hasUnsyncedChanges(pageId))
+    }
+
+    @Test fun `foreign save since our copy asks first and confirms exactly that state`() = runTest {
+        api.restoreResponder = { _, _ ->
+            FakeContentApi.error(
+                409,
+                """{"error_code":"PAGE_CONFLICT","server_updated_at":"t5","server_editor_name":"autor","server_editor_device":"Mac"}""",
+            )
+        }
+
+        val err = repo.restoreRevision(pageId, 5).exceptionOrNull() as RestoreConflictException
+
+        assertEquals("t0", api.restoreRequests.single().expected_updated_at)
+        assertEquals("t5", err.serverUpdatedAt)
+        assertEquals("Mac", err.serverEditor)
+        assertEquals("<p>old</p>", db.pageDao().byId(pageId)!!.html)
+
+        api.restoreResponder = { _, _ -> Response.success(RestoreResponse(ok = true, restored_from = 5)) }
+        api.pageResponder = { PageDto(id = it, name = "S", html = "<p>restored</p>", updated_at = "t6") }
+        val page = repo.restoreRevision(pageId, 5, confirmed = err).getOrThrow()
+
+        assertEquals("t5", api.restoreRequests.last().expected_updated_at)
+        assertEquals("<p>restored</p>", page.html)
+    }
+
+    @Test fun `conflict without a stamp loads it before asking`() = runTest {
+        api.restoreResponder = { _, _ -> FakeContentApi.error(409, "<html>Proxy</html>") }
+        api.pageResponder = { PageDto(id = it, name = "S", html = "<p>fremd</p>", updated_at = "t7") }
+
+        val err = repo.restoreRevision(pageId, 5).exceptionOrNull() as RestoreConflictException
+        assertEquals("t7", err.serverUpdatedAt)
+
+        repo.restoreRevision(pageId, 5, confirmed = err)
+        assertEquals("t7", api.restoreRequests.last().expected_updated_at)
+    }
+
+    @Test fun `conflict without any stamp fails instead of asking`() = runTest {
+        api.restoreResponder = { _, _ -> FakeContentApi.error(409, """{"error_code":"PAGE_CONFLICT","server_updated_at":null}""") }
+        api.pageResponder = { PageDto(id = it, name = "S", html = "<p>fremd</p>", updated_at = null) }
+
+        val err = repo.restoreRevision(pageId, 5).exceptionOrNull()
+
+        assertEquals(409, (err as HttpException).code())
+        assertEquals("<p>old</p>", db.pageDao().byId(pageId)!!.html)
+    }
+
+    @Test fun `restore right after a server merge does not ask about our own state`() = runTest {
+        // Nach einem Merge ist der Cache-Stempel absichtlich älter als der Server-Stand.
+        api.restoreResponder = { _, _ -> FakeContentApi.error(409, """{"error_code":"PAGE_CONFLICT","server_updated_at":"t1"}""") }
+        api.pageResponder = {
+            api.restoreResponder = { _, _ -> Response.success(RestoreResponse(ok = true, restored_from = 5)) }
+            PageDto(id = it, name = "S", html = "<p>old</p>", updated_at = "t1")
+        }
+
+        repo.restoreRevision(pageId, 5).getOrThrow()
+
+        assertEquals(listOf("t0", "t1"), api.restoreRequests.map { it.expected_updated_at })
+    }
+
+    @Test fun `save without a cached page keeps the text`() = runTest {
+        api.savePageResponder = { throw java.io.IOException("offline") }
+        repo.savePage(99, bookId, "<p>frei</p>")
+
+        val page = db.pageDao().byId(99)!!
+        assertEquals("<p>frei</p>", page.html)
+        assertTrue(page.dirty)
+        assertEquals("<p>frei</p>", repo.loadPage(99, bookId).getOrThrow().html)
     }
 }

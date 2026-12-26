@@ -1,8 +1,5 @@
 package ch.schreibwerkstatt.mobile.ui.editor
 
-import android.content.Intent
-import android.net.Uri
-import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -31,12 +28,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import ch.schreibwerkstatt.mobile.R
-import ch.schreibwerkstatt.mobile.editor.EditorEvent
+import ch.schreibwerkstatt.mobile.ui.components.ConfirmDialog
 import ch.schreibwerkstatt.mobile.ui.components.formatServerTime
 
 /**
@@ -45,8 +41,7 @@ import ch.schreibwerkstatt.mobile.ui.components.formatServerTime
  */
 @Composable
 internal fun ConflictDialog(
-    conflict: EditorEvent.Conflict,
-    state: EditorUiState,
+    conflict: ConflictUi,
     onDismiss: () -> Unit,
     onRetryPreview: () -> Unit,
     onKeepLocal: () -> Unit,
@@ -57,9 +52,7 @@ internal fun ConflictDialog(
     val updatedAt = conflict.serverUpdatedAt?.let(::formatServerTime)
         ?: stringResource(R.string.editor_conflict_unknown_time)
     val emptyLabel = stringResource(R.string.editor_conflict_empty)
-    val busy = state.resolving
-    val localText = state.conflictLocalText
-    val serverText = state.conflictServerText
+    val busy = conflict.resolving
     AlertDialog(
         // Kein Schliessen per Antippen daneben: der Konflikt verlangt eine bewusste
         // Wahl. Zurück-Taste schliesst weiterhin (Topbar-Hinweis öffnet erneut).
@@ -70,15 +63,15 @@ internal fun ConflictDialog(
             Column {
                 Text(stringResource(R.string.editor_conflict_message, editorName, updatedAt))
                 Spacer(Modifier.height(16.dp))
-                when {
-                    state.conflictLoading -> Row(verticalAlignment = Alignment.CenterVertically) {
+                when (val preview = conflict.preview) {
+                    ConflictPreviewUi.Loading -> Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(12.dp))
                         Text(stringResource(R.string.editor_conflict_loading))
                     }
                     // Vorschau nicht ladbar (z.B. offline): kein irreführendes
                     // «(leer)» für beide Fassungen, sondern Hinweis + erneuter Versuch.
-                    state.conflictPreviewFailed || localText == null || serverText == null -> Column {
+                    ConflictPreviewUi.Failed -> Column {
                         Text(
                             stringResource(R.string.editor_conflict_preview_failed),
                             style = MaterialTheme.typography.bodyMedium,
@@ -88,15 +81,15 @@ internal fun ConflictDialog(
                             Text(stringResource(R.string.editor_conflict_preview_retry))
                         }
                     }
-                    else -> {
+                    is ConflictPreviewUi.Ready -> {
                         ConflictVersionBlock(
                             label = stringResource(R.string.editor_conflict_your_version),
-                            text = localText.ifBlank { emptyLabel },
+                            text = preview.local.ifBlank { emptyLabel },
                         )
                         Spacer(Modifier.height(12.dp))
                         ConflictVersionBlock(
                             label = stringResource(R.string.editor_conflict_server_version),
-                            text = serverText.ifBlank { emptyLabel },
+                            text = preview.server.ifBlank { emptyLabel },
                         )
                     }
                 }
@@ -121,26 +114,18 @@ internal fun ConflictDialog(
 
     // Rückfrage vor „Server übernehmen": die lokale Fassung geht unwiderruflich verloren.
     if (showDiscardConfirm) {
-        AlertDialog(
-            onDismissRequest = { showDiscardConfirm = false },
-            properties = DialogProperties(dismissOnClickOutside = false),
-            title = { Text(stringResource(R.string.editor_conflict_discard_title)) },
-            text = { Text(stringResource(R.string.editor_conflict_discard_message)) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showDiscardConfirm = false
-                        onLoadServer()
-                    },
-                    enabled = !state.resolving,
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                ) { Text(stringResource(R.string.editor_conflict_discard_confirm)) }
+        ConfirmDialog(
+            title = stringResource(R.string.editor_conflict_discard_title),
+            text = stringResource(R.string.editor_conflict_discard_message),
+            confirmLabel = stringResource(R.string.editor_conflict_discard_confirm),
+            onConfirm = {
+                showDiscardConfirm = false
+                onLoadServer()
             },
-            dismissButton = {
-                TextButton(onClick = { showDiscardConfirm = false }) {
-                    Text(stringResource(R.string.action_cancel))
-                }
-            },
+            onDismiss = { showDiscardConfirm = false },
+            destructive = true,
+            confirmEnabled = !busy,
+            dismissOnClickOutside = false,
         )
     }
 }
@@ -172,45 +157,4 @@ private fun ConflictVersionBlock(label: String, text: String) {
             Text(text, style = MaterialTheme.typography.bodySmall)
         }
     }
-}
-
-/** Vor erneuter Anfrage erklären, wozu das Diktat das Mikrofon braucht. */
-@Composable
-internal fun MicRationaleDialog(onDismiss: () -> Unit, onRequest: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.editor_mic_rationale_title)) },
-        text = { Text(stringResource(R.string.editor_mic_rationale_message)) },
-        confirmButton = {
-            TextButton(onClick = onRequest) { Text(stringResource(R.string.editor_mic_grant)) }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
-        },
-    )
-}
-
-/** Berechtigung dauerhaft abgelehnt: in die App-Einstellungen leiten. */
-@Composable
-internal fun MicBlockedDialog(onDismiss: () -> Unit) {
-    val context = LocalContext.current
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.editor_mic_rationale_title)) },
-        text = { Text(stringResource(R.string.editor_mic_blocked)) },
-        confirmButton = {
-            TextButton(onClick = {
-                onDismiss()
-                context.startActivity(
-                    Intent(
-                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.fromParts("package", context.packageName, null),
-                    )
-                )
-            }) { Text(stringResource(R.string.editor_mic_open_settings)) }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
-        },
-    )
 }

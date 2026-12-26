@@ -1,8 +1,8 @@
 package ch.schreibwerkstatt.mobile.data.net
 
-import ch.schreibwerkstatt.mobile.BuildConfig
+import ch.schreibwerkstatt.mobile.data.net.dto.ConfigDto
 import ch.schreibwerkstatt.mobile.data.prefs.TokenStore
-import com.jakewharton.retrofit2.converter.kotlinx.serialization.asConverterFactory
+import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -12,13 +12,12 @@ import okhttp3.Request
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Baut Retrofit-Clients gegen die (zur Laufzeit variable) Server-Basis-URL.
- * Cached pro Basis-URL — bei URL-Wechsel (Settings) wird neu gebaut.
- *
- * Pairing (Cookie-Session) läuft NICHT hierüber, sondern im WebView via
- * injiziertem fetch (siehe PairingScreen).
+ * Cached pro Basis-URL — koppelt der Nutzer mit einem anderen Server, wird neu gebaut.
+ * Auch das Pairing prüft sein Token hierüber ([verifyToken]).
  */
 open class NetworkClient(
     private val tokenStore: TokenStore,
@@ -29,10 +28,9 @@ open class NetworkClient(
     @Volatile private var cachedBaseUrl: String? = null
     @Volatile private var cachedRetrofit: Retrofit? = null
 
-    private fun okHttp(): OkHttpClient {
-        val builder = OkHttpClient.Builder()
-            .addInterceptor(AuthInterceptor(tokenStore::token, tokenStore::clear))
-            .connectTimeout(15, TimeUnit.SECONDS)
+    private fun okHttp(auth: AuthInterceptor): OkHttpClient {
+        val builder = BaseHttpClient.newBuilder()
+            .addInterceptor(auth)
             .readTimeout(45, TimeUnit.SECONDS)   // STT-Cold-Start grosszügig
             .writeTimeout(45, TimeUnit.SECONDS)
         if (debug) {
@@ -50,15 +48,13 @@ open class NetworkClient(
         val contentType = "application/json".toMediaType()
         val retrofit = Retrofit.Builder()
             .baseUrl(normalized)
-            .client(okHttp())
+            .client(okHttp(AuthInterceptor(tokenStore::token, tokenStore::clear)))
             .addConverterFactory(json.asConverterFactory(contentType))
             .build()
         cachedBaseUrl = normalized
         cachedRetrofit = retrofit
         return retrofit
     }
-
-    val jsonParser: Json get() = json
 
     // open: Tests überschreiben diese Factories, um die Retrofit-APIs durch Fakes
     // zu ersetzen (siehe SyncEngineTest / ContentRepositorySaveTest).
@@ -71,26 +67,27 @@ open class NetworkClient(
 
     /**
      * Prüft im Pairing ein manuell eingegebenes Device-Token gegen `GET …/config`
-     * (liegt hinter dem Auth-Guard). Bewusst eigenständig — mit explizitem
-     * `Authorization`-Header statt über [AuthInterceptor]/[TokenStore], weil das
-     * Token erst nach erfolgreicher Prüfung abgelegt wird.
+     * (liegt hinter dem Auth-Guard). Der eigene [AuthInterceptor] trägt das Token aus dem
+     * Formular statt aus dem [TokenStore], weil es erst nach erfolgreicher Prüfung abgelegt
+     * wird; ein 401 verwirft hier also nichts. Wirft nie: Eine unbrauchbare Adresse oder
+     * ein Token mit unerlaubten Zeichen ist [VerifyResult.Failed].
      */
     suspend fun verifyToken(baseUrl: String, token: String): VerifyResult = withContext(Dispatchers.IO) {
-        val normalized = baseUrl.trimEnd('/') + "/"
-        val request = Request.Builder()
-            .url(normalized + "config")
-            .header("Authorization", "Bearer $token")
-            .header("X-Client-Version", BuildConfig.CLIENT_VERSION)
-            .get()
-            .build()
         try {
-            okHttp().newCall(request).execute().use { resp ->
+            val request = Request.Builder().url(baseUrl.trimEnd('/') + "/config").build()
+            okHttp(AuthInterceptor(token = { token }, onUnauthorized = {})).newCall(request).execute().use { resp ->
                 when {
-                    resp.isSuccessful -> VerifyResult.Ok
+                    resp.isSuccessful -> VerifyResult.Ok(
+                        // Nur Beiwerk: ohne lesbares Konto fragt das Pairing nach.
+                        runCatching { json.decodeFromString(ConfigDto.serializer(), resp.body.string()) }
+                            .getOrNull()?.user?.email?.takeIf { it.isNotBlank() }
+                    )
                     resp.code == 401 -> VerifyResult.Unauthorized
                     else -> VerifyResult.Failed("HTTP ${resp.code}")
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             VerifyResult.Failed(e.message ?: e.javaClass.simpleName)
         }
@@ -108,7 +105,8 @@ internal val ApiJson: Json = Json {
 }
 
 sealed interface VerifyResult {
-    object Ok : VerifyResult
+    /** [account] = Adresse des Kontos, zu dem das Token gehört; null, wenn der Server sie nicht nennt. */
+    data class Ok(val account: String?) : VerifyResult
     object Unauthorized : VerifyResult
     data class Failed(val message: String) : VerifyResult
 }

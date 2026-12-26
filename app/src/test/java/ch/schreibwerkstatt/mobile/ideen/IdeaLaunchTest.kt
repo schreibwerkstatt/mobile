@@ -33,12 +33,12 @@ class IdeaLaunchTest {
         }
 
     @Test fun `shortcut and tile action opens an empty capture`() {
-        assertEquals(IdeaLaunch(""), parseIdeaLaunch(Intent(ACTION_NEW_IDEA)))
+        assertEquals("", parseIdeaLaunch(Intent(ACTION_NEW_IDEA))?.text)
     }
 
     @Test fun `share via idea alias prefills subject and text`() {
         val l = parseIdeaLaunch(share(alias = true, text = "https://x.ch/a", subject = "Artikel"))
-        assertEquals(IdeaLaunch("Artikel\nhttps://x.ch/a"), l)
+        assertEquals("Artikel\nhttps://x.ch/a", l?.text)
         assertTrue(isIdeaShare(share(alias = true, text = "t")))
     }
 

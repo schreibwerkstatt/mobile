@@ -1,12 +1,16 @@
 package ch.schreibwerkstatt.mobile.ui.history
 
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.key
+import android.webkit.RenderProcessGoneDetail
+import androidx.compose.ui.platform.LocalResources
+import ch.schreibwerkstatt.mobile.data.quietly
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.clickable
-import ch.schreibwerkstatt.mobile.ui.theme.LocalAppDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,7 +26,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PushPin
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -37,7 +40,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -47,11 +49,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -61,30 +65,25 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import ch.schreibwerkstatt.mobile.R
 import ch.schreibwerkstatt.mobile.data.net.dto.RevisionDto
 import ch.schreibwerkstatt.mobile.locator
+import ch.schreibwerkstatt.mobile.ui.components.ConfirmDialog
 import ch.schreibwerkstatt.mobile.ui.components.SkeletonList
 import ch.schreibwerkstatt.mobile.ui.components.UiError
 import ch.schreibwerkstatt.mobile.ui.components.formatServerTime
 import ch.schreibwerkstatt.mobile.ui.components.message
 import ch.schreibwerkstatt.mobile.ui.components.text
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.text.style.TextOverflow
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
-import java.util.Locale
+import ch.schreibwerkstatt.mobile.ui.theme.LocalAppDarkTheme
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HistoryScreen(
-    bookId: Long,
     pageId: Long,
     pageTitle: String,
     onBack: () -> Unit,
     onRestored: (pageId: Long) -> Unit,
 ) {
     val context = LocalContext.current
-    val vm: HistoryViewModel = viewModel(factory = HistoryViewModel.factory(context.locator, bookId, pageId))
+    val resources = LocalResources.current
+    val vm: HistoryViewModel = viewModel(factory = HistoryViewModel.factory(context.locator, pageId))
     val state by vm.state.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -93,7 +92,7 @@ fun HistoryScreen(
     val errorTemplate = stringResource(R.string.history_action_error)
     LaunchedEffect(state.message) {
         state.message?.let {
-            snackbarHostState.showSnackbar(errorTemplate.format(it.message(context.resources)))
+            snackbarHostState.showSnackbar(errorTemplate.format(it.message(resources)))
             vm.consumeMessage()
         }
     }
@@ -203,18 +202,26 @@ fun HistoryScreen(
 
     // Flush vor dem Restore gescheitert: lokale Änderungen würden verworfen.
     if (state.discardWarningRevId != null) {
-        AlertDialog(
-            onDismissRequest = vm::dismissDiscardWarning,
-            title = { Text(stringResource(R.string.history_restore_unsynced_title)) },
-            text = { Text(stringResource(R.string.history_restore_unsynced_message)) },
-            confirmButton = {
-                TextButton(onClick = vm::confirmDiscardAndRestore) {
-                    Text(stringResource(R.string.history_restore_anyway))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = vm::dismissDiscardWarning) { Text(stringResource(R.string.action_cancel)) }
-            },
+        ConfirmDialog(
+            title = stringResource(R.string.history_restore_unsynced_title),
+            text = stringResource(R.string.history_restore_unsynced_message),
+            confirmLabel = stringResource(R.string.history_restore_anyway),
+            onConfirm = vm::confirmDiscardAndRestore,
+            onDismiss = vm::dismissDiscardWarning,
+            destructive = true,
+        )
+    }
+
+    // Der Abschnitt wurde inzwischen anderswo gespeichert: nachfragen statt überschreiben.
+    state.restoreConflict?.let { conflict ->
+        val who = conflict.cause.serverEditor?.takeIf { it.isNotBlank() }
+        ConfirmDialog(
+            title = stringResource(R.string.history_restore_conflict_title),
+            text = if (who != null) stringResource(R.string.history_restore_conflict_message_by, who)
+            else stringResource(R.string.history_restore_conflict_message),
+            confirmLabel = stringResource(R.string.history_restore_anyway),
+            onConfirm = vm::confirmRestoreOverConflict,
+            onDismiss = vm::dismissRestoreConflict,
         )
     }
 }
@@ -373,18 +380,12 @@ private fun RevisionPreviewDialog(
     }
 
     if (confirm) {
-        AlertDialog(
-            onDismissRequest = { confirm = false },
-            title = { Text(stringResource(R.string.history_restore_confirm_title)) },
-            text = { Text(stringResource(R.string.history_restore_confirm_message)) },
-            confirmButton = {
-                TextButton(onClick = { confirm = false; onRestore() }) {
-                    Text(stringResource(R.string.history_restore))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirm = false }) { Text(stringResource(R.string.action_cancel)) }
-            },
+        ConfirmDialog(
+            title = stringResource(R.string.history_restore_confirm_title),
+            text = stringResource(R.string.history_restore_confirm_message),
+            confirmLabel = stringResource(R.string.history_restore),
+            onConfirm = { confirm = false; onRestore() },
+            onDismiss = { confirm = false },
         )
     }
 }
@@ -412,8 +413,12 @@ private fun RevisionWebView(html: String, modifier: Modifier = Modifier) {
           p.removed { border-left: 3px solid ${if (dark) "#E07070" else "#B03A3A"}; padding-left: 8px; }
         </style></head><body>$html</body></html>
     """.trimIndent()
-    AndroidView(
+    // Renderer abgestürzt oder vom System beendet: neue WebView aufbauen. Begrenzt, falls
+    // gerade diese Fassung ihn jedes Mal umwirft.
+    var generation by remember(html) { mutableIntStateOf(0) }
+    if (generation <= MAX_RENDERER_RESTARTS) key(generation) { AndroidView(
         modifier = modifier,
+        onRelease = WebView::destroy,
         factory = { ctx ->
             WebView(ctx).apply {
                 settings.javaScriptEnabled = false
@@ -426,13 +431,19 @@ private fun RevisionWebView(html: String, modifier: Modifier = Modifier) {
                         view: WebView, request: WebResourceRequest,
                     ): Boolean {
                         if (request.url.scheme == "https" || request.url.scheme == "http") {
-                            runCatching {
+                            quietly {
                                 ctx.startActivity(
                                     Intent(Intent.ACTION_VIEW, request.url)
                                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 )
                             }
                         }
+                        return true
+                    }
+
+                    // Ohne diesen Override beendet Android die ganze App.
+                    override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                        generation++
                         return true
                     }
                 }
@@ -443,8 +454,10 @@ private fun RevisionWebView(html: String, modifier: Modifier = Modifier) {
             it.setBackgroundColor(bgArgb)
             it.loadDataWithBaseURL(null, doc, "text/html", "utf-8", null)
         },
-    )
+    ) }
 }
+
+private const val MAX_RENDERER_RESTARTS = 2
 
 /** ARGB → CSS-`#RRGGBB` (Alpha ignoriert; Theme-Flächen sind opak). */
 private fun cssColor(argb: Int): String = String.format("#%06X", argb and 0xFFFFFF)

@@ -6,6 +6,7 @@ import ch.schreibwerkstatt.mobile.BuildConfig
 import ch.schreibwerkstatt.mobile.data.db.PageEntity
 import ch.schreibwerkstatt.mobile.data.repo.ContentRepository
 import ch.schreibwerkstatt.mobile.data.repo.SaveResult
+import ch.schreibwerkstatt.mobile.data.resultOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -89,7 +90,7 @@ class EditorBridge(
     /** Saves zwischen Übergabe an die Bridge und Ergebnis — solange bietet [pullIntoEditor] nichts an. */
     private val savesInFlight = AtomicInteger(0)
 
-    /** Server-Stempel des zuletzt angebotenen Pull-Stands (ein abgelehnter wird nicht erneut angeboten). */
+    /** Server-Stempel des Pull-Stands, dessen Antwort noch aussteht oder der eingespielt ist. */
     @Volatile private var lastOffered: String? = null
 
     /** Angebotene Pull-Stände bis zur Antwort aus host.html ([pulledApplied]). */
@@ -131,8 +132,10 @@ class EditorBridge(
             evalJs("window.__sw.reject('${reqId.esc()}', 'bad payload');")
             return
         }
+        // Beim Abschnittswechsel sichert der Editor den verlassenen, nicht den offenen Abschnitt.
+        val target = payload.id ?: pageId
         val localId = try {
-            repo.queueSave(pageId, bookId, payload.html)
+            repo.queueSave(target, bookId, payload.html)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -143,23 +146,51 @@ class EditorBridge(
             return
         }
         evalJs("window.__sw.resolve('${reqId.esc()}', null);")
-        report(repo.pushSave(localId))
+        push(target, localId)
+    }
+
+    /** Netz-Flush; gemeldet wird nur, was den Abschnitt dieses Screens betrifft. */
+    private suspend fun push(target: Long, localId: Long) {
+        // Lokal liegt der Text schon; ein Fehler hier verschiebt nur den Versand.
+        val result = resultOf { repo.pushSave(localId) }.getOrDefault(SaveResult.Queued)
+        if (target == pageId) report(result)
+    }
+
+    @Serializable
+    private data class SaveFailedPayload(val pageId: Long, val name: String? = null, val html: String)
+
+    /**
+     * Der letzte Save eines Abschnitts ist gescheitert, während der Editor ihn verliess
+     * (`handle.onSaveFailed`, Bundles ab api 22): [payloadJson] trägt die letzte Kopie des
+     * Texts und den verlassenen Abschnitt. Im App-Scope, weil die WebView gerade abgeräumt wird.
+     */
+    @JavascriptInterface
+    fun saveFailed(payloadJson: String) {
+        val payload = runCatching { json.decodeFromString(SaveFailedPayload.serializer(), payloadJson) }
+            .getOrElse { e -> onEvent(EditorEvent.Error(e.message ?: "bad payload")); return }
+        saveScope.launch {
+            repo.rescueSave(payload.pageId, bookId, payload.name, payload.html)
+                ?.let { localId -> push(payload.pageId, localId) }
+        }
     }
 
     /** Ausgang des Netz-Flushs an UI und Editor melden. */
     private fun report(res: SaveResult) {
         when (res) {
-            is SaveResult.Saved -> if (res.merged) {
-                // Server hat fremde Änderungen eingearbeitet: wie einen frischen
-                // Server-Stand still einspielen. host.html tut das nur, wenn seit
-                // dem Absenden nicht weitergetippt wurde (sonst mergt der nächste
-                // Save erneut auf dem Server).
-                val out = json.encodeToString(
-                    BridgePage.serializer(),
-                    BridgePage(res.page.id, res.page.name, res.page.html)
-                )
-                evalJs("window.__sw && window.__sw.applyServerPage(${jsString(out)});")
-                onEvent(EditorEvent.Merged)
+            is SaveResult.Saved -> {
+                onEvent(EditorEvent.Saved)
+                if (res.merged) {
+                    // Server hat fremde Änderungen eingearbeitet: wie einen frischen
+                    // Server-Stand still einspielen. host.html tut das nur, wenn seit
+                    // dem Absenden nicht weitergetippt wurde (sonst mergt der nächste
+                    // Save erneut auf dem Server).
+                    val out = json.encodeToString(
+                        BridgePage.serializer(),
+                        BridgePage(res.page.id, res.page.name, res.page.html)
+                    )
+                    evalJs("window.__sw && window.__sw.applyServerPage(${jsString(out)});")
+                    onEvent(EditorEvent.Merged)
+                }
             }
             SaveResult.Queued -> onEvent(EditorEvent.SavedOffline)
             SaveResult.Superseded -> Unit // der neuere Save meldet sich selbst
@@ -199,8 +230,9 @@ class EditorBridge(
      * Sync-Pull in den offenen Editor: neueren Server-Stand dieses Abschnitts holen
      * und host.html anbieten (`window.__sw.applyPulledPage` → `replaceContent`).
      * Cache und Basis zieht erst [pulledApplied] nach, wenn der Editor ihn
-     * tatsächlich eingespielt hat; lehnt er ab (es wurde weitergetippt), mergt der
-     * nächste Save auf dem Server. Während eines Saves wird nichts angeboten.
+     * tatsächlich eingespielt hat; lehnt er ab (es wurde weitergetippt oder die
+     * Tastatur komponiert), mergt der nächste Save auf dem Server oder der nächste Takt
+     * bietet den Stand erneut an. Während eines Saves wird nichts angeboten.
      */
     suspend fun pullIntoEditor() {
         if (savesInFlight.get() > 0) return
@@ -217,7 +249,12 @@ class EditorBridge(
     @JavascriptInterface
     fun pulledApplied(token: String, applied: Boolean) {
         val page = offered.remove(token) ?: return
-        if (!applied) return
+        if (!applied) {
+            // Auch eine laufende Tastatur-Komposition lehnt ab, ohne dass getippt wurde und
+            // ein Save folgte: im nächsten Takt nochmals anbieten.
+            lastOffered = null
+            return
+        }
         scope.launch {
             if (repo.adoptServerPage(page)) onEvent(EditorEvent.Pulled)
         }
@@ -320,6 +357,8 @@ class EditorBridge(
 
 sealed interface EditorEvent {
     data object Ready : EditorEvent
+    /** Save am Server gelandet (auch zusammengeführt; dann folgt [Merged]). */
+    data object Saved : EditorEvent
     data object SavedOffline : EditorEvent
     /** Save gelandet, der Server hat ihn mit einem fremden Stand zusammengeführt. */
     data object Merged : EditorEvent

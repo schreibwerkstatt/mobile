@@ -6,7 +6,10 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import ch.schreibwerkstatt.mobile.ServiceLocator
-import ch.schreibwerkstatt.mobile.audio.DictationController
+import ch.schreibwerkstatt.mobile.audio.DictationRecorder
+import ch.schreibwerkstatt.mobile.audio.DictationSession
+import ch.schreibwerkstatt.mobile.audio.DictationState
+import ch.schreibwerkstatt.mobile.audio.DictationTarget
 import ch.schreibwerkstatt.mobile.audio.SilenceDetector
 import ch.schreibwerkstatt.mobile.bundle.BundleManager
 import ch.schreibwerkstatt.mobile.bundle.EditorApiUnsupportedException
@@ -21,8 +24,9 @@ import ch.schreibwerkstatt.mobile.editor.WritingTimeTracker
 import ch.schreibwerkstatt.mobile.ui.components.UiError
 import ch.schreibwerkstatt.mobile.ui.components.toUiError
 import ch.schreibwerkstatt.mobile.ui.tree.orderedPages
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,7 +34,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.io.File
 
 /** Grund für einen fehlgeschlagenen Bundle-Load — Text erst in [EditorScreen] aufgelöst. */
 enum class BundleError {
@@ -83,6 +86,24 @@ sealed interface EditorMsg {
     data class Raw(val text: String) : EditorMsg
 }
 
+/** Beide Fassungen eines Konflikts als Klartext für die Vergleichsansicht. */
+sealed interface ConflictPreviewUi {
+    data object Loading : ConflictPreviewUi
+    /** Nicht ladbar (z.B. offline); der Dialog bietet „Erneut laden". */
+    data object Failed : ConflictPreviewUi
+    data class Ready(val local: String, val server: String) : ConflictPreviewUi
+}
+
+data class ConflictUi(
+    val serverEditorName: String?,
+    val serverUpdatedAt: String?,
+    /** Weggetippt bleibt der Konflikt bestehen; der Topbar-Hinweis öffnet den Dialog erneut. */
+    val dialogOpen: Boolean = true,
+    val preview: ConflictPreviewUi = ConflictPreviewUi.Loading,
+    /** Eine Auflösung läuft — alle Dialog-Aktionen sind gesperrt. */
+    val resolving: Boolean = false,
+)
+
 data class EditorUiState(
     val bundle: BundleState = BundleState.Loading,
     val sttEnabled: Boolean = false,
@@ -92,28 +113,9 @@ data class EditorUiState(
     val spellcheckEnabled: Boolean = false,
     /** Tipp-Pause vor einer Prüfung (Server-Vorgabe aus `/config`). */
     val spellcheckDebounceMs: Long = 1500,
-    val recording: Boolean = false,
-    val transcribing: Boolean = false,
-    /** Live-Pegel des Mikrofons (0..1) während der Aufnahme – treibt die Pegel-Anzeige. */
-    val level: Float = 0f,
     val message: EditorMsg? = null,
-    val conflict: EditorEvent.Conflict? = null,
-    /**
-     * Es existiert ein noch nicht aufgelöster Konflikt für diese Seite – auch wenn
-     * der Dialog gerade weggetippt ist. Treibt den dauerhaften Topbar-Hinweis,
-     * damit ein „klebender" lokaler Stand nicht unbemerkt bleibt.
-     */
-    val hasOpenConflict: Boolean = false,
-    /** Lokale Fassung (Klartext) für die Konflikt-Vergleichsansicht; null = noch nicht geladen. */
-    val conflictLocalText: String? = null,
-    /** Server-Fassung (Klartext) für die Konflikt-Vergleichsansicht; null = noch nicht geladen. */
-    val conflictServerText: String? = null,
-    /** true, während die beiden Konflikt-Fassungen geladen werden. */
-    val conflictLoading: Boolean = false,
-    /** Laden der Konflikt-Fassungen fehlgeschlagen (Dialog bietet „Erneut laden"). */
-    val conflictPreviewFailed: Boolean = false,
-    /** Eine Konflikt-Auflösung läuft — alle Dialog-Aktionen sind gesperrt. */
-    val resolving: Boolean = false,
+    /** Ungelöster Konflikt dieses Abschnitts, auch wenn sein Dialog gerade weggetippt ist. */
+    val conflict: ConflictUi? = null,
     /** host.html konnte den Editor nicht starten (Fehler vor `onReady`). */
     val bootFailed: Boolean = false,
     /** Technischer Zusatz zu [bootFailed] (Exception-Message aus JS), sonst null. */
@@ -129,7 +131,7 @@ class EditorViewModel(
     private val bundleManager: BundleManager,
     private val network: NetworkClient,
     private val settings: SettingsStore,
-    private val dictation: DictationController,
+    recorder: DictationRecorder,
     private val spellcheck: SpellcheckClient,
     /** App-Scope für den Save-Pfad; überdauert dieses ViewModel (Schliess-Save). */
     private val appScope: CoroutineScope,
@@ -140,13 +142,18 @@ class EditorViewModel(
     private val _state = MutableStateFlow(EditorUiState())
     val state: StateFlow<EditorUiState> = _state.asStateFlow()
 
-    /** Zuletzt gesehener Konflikt – damit der Topbar-Hinweis den Dialog wieder öffnen kann. */
-    private var lastConflict: EditorEvent.Conflict? = null
+    private val dictation = DictationSession(
+        recorder = recorder,
+        silence = SilenceDetector(speechAmplitude = 1_500, maxSegmentMs = 120_000L),
+        scope = viewModelScope,
+        target = { DictationTarget(bookId, pageId) },
+        onText = ::deliverText,
+        onRecordFailed = { e -> _state.update { it.copy(message = EditorMsg.RecordFailed(e.message)) } },
+        onTranscribeFailed = { e -> _state.update { it.copy(message = EditorMsg.TranscribeFailed(e.toUiError())) } },
+    )
 
-    private val silence = SilenceDetector(speechAmplitude = 1_500, maxSegmentMs = 120_000L)
-
-    /** Läuft, solange ein Diktat-Segment auf eine Sprechpause überwacht wird. */
-    private var monitorJob: Job? = null
+    /** Eigener Flow: Der Pegel ändert sich laufend und soll nicht den ganzen Editor-Zustand treffen. */
+    val dictationState: StateFlow<DictationState> = dictation.state
 
     /**
      * Ziel für erkannten Diktat-Text: die aktuell angezeigte WebView (vom Screen
@@ -189,12 +196,7 @@ class EditorViewModel(
         // anzeigen – sonst klebt die dirty-Seite stumm auf dem lokalen Stand.
         // Eigener Launch, damit der Hinweis nicht hinter dem Bundle-Download wartet.
         viewModelScope.launch {
-            repo.openConflict(pageId)?.let { w ->
-                val c = EditorEvent.Conflict(w.note, null)
-                lastConflict = c
-                _state.update { st -> st.copy(conflict = c, hasOpenConflict = true) }
-                loadConflictPreviews()
-            }
+            repo.openConflict(pageId)?.let { w -> showConflict(w.note, null) }
         }
 
         loadBundle()
@@ -296,9 +298,16 @@ class EditorViewModel(
             }
         }
         writingTime.resume()
-        while (true) {
-            delay(WRITING_TIME_INTERVAL_MS)
-            writingTime.tick()
+        try {
+            while (true) {
+                delay(WRITING_TIME_INTERVAL_MS)
+                writingTime.tick()
+            }
+        } finally {
+            // Das angebrochene Intervall beim Verlassen noch melden. Dieser Block ist schon
+            // gecancelt, darum im App-Scope; UNDISPATCHED rechnet die Sekunden sofort ab,
+            // bevor ein erneutes resume() die Uhr zurücksetzt.
+            appScope.launch(start = CoroutineStart.UNDISPATCHED) { writingTime.tick() }
         }
     }
 
@@ -348,14 +357,7 @@ class EditorViewModel(
      * Backstack: laufende Aufnahme verwerfen, damit das Mikrofon nicht im Hintergrund
      * weiterläuft (gleiches Verhalten wie beim Schliessen über Zurück → [onCleared]).
      */
-    fun stopDictationOnLeave() {
-        monitorJob?.cancel()
-        monitorJob = null
-        if (dictation.isRecording) {
-            dictation.cancel()
-            _state.update { it.copy(recording = false, level = 0f) }
-        }
-    }
+    fun stopDictationOnLeave() = dictation.cancel()
 
     /** Bundle-Load erneut versuchen (Retry-Button im Fehlerzustand). */
     fun reloadBundle() {
@@ -402,14 +404,10 @@ class EditorViewModel(
             is EditorEvent.SavedOffline -> _state.update { st -> st.copy(message = EditorMsg.SavedOffline) }
             is EditorEvent.Merged -> _state.update { st -> st.copy(message = EditorMsg.Merged) }
             is EditorEvent.Pulled -> _state.update { st -> st.copy(message = EditorMsg.Pulled) }
+            is EditorEvent.Saved -> clearResolvedConflict()
             is EditorEvent.Conflict -> {
-                lastConflict = event
-                _state.update { st -> st.copy(
-                    conflict = event,
-                    hasOpenConflict = true,
-                    message = EditorMsg.Conflict(event.serverEditorName),
-                ) }
-                loadConflictPreviews()
+                _state.update { st -> st.copy(message = EditorMsg.Conflict(event.serverEditorName)) }
+                showConflict(event.serverEditorName, event.serverUpdatedAt)
             }
             is EditorEvent.Locked -> _state.update { st -> st.copy(message = EditorMsg.Locked(event.lockedByEmail)) }
             is EditorEvent.Rejected -> _state.update { st -> st.copy(message = EditorMsg.Rejected(event.code)) }
@@ -432,83 +430,52 @@ class EditorViewModel(
 
     // ── Diktat ────────────────────────────────────────────────────────────────
 
+    /** Startet/stoppt die Aufnahme; der erkannte Text geht an die aktuelle WebView ([attachTextSink]). */
+    fun toggleDictation() = dictation.toggle()
+
+    // ── Konflikt ──────────────────────────────────────────────────────────────
+
+    private fun updateConflict(change: (ConflictUi) -> ConflictUi) =
+        _state.update { st -> st.copy(conflict = st.conflict?.let(change)) }
+
+    private fun showConflict(editorName: String?, updatedAt: String?) {
+        _state.update { st ->
+            st.copy(conflict = ConflictUi(editorName, updatedAt, resolving = st.conflict?.resolving == true))
+        }
+        loadConflictPreviews()
+    }
+
     /**
-     * Startet/stoppt die Aufnahme. Beim Start überwacht ein Monitor-Job die
-     * Amplitude und beendet das Segment automatisch nach einer Sprechpause
-     * (oder an der Maximaldauer). Manuelles Antippen stoppt sofort. In beiden
-     * Fällen wird transkribiert und der erkannte Text an die aktuelle WebView
-     * geliefert (siehe [attachTextSink]).
+     * Ein späterer Save ist durchgegangen (z.B. vom Server zusammengeführt): Der Konflikt ist
+     * damit erledigt. Ohne Aufräumen bliebe der Dialog stehen und „Eigene behalten" oder
+     * „Server laden" griffe auf einen Konflikt zu, den es nicht mehr gibt. Eine laufende
+     * Auflösung räumt selbst auf.
      */
-    fun toggleDictation() {
-        if (!dictation.isRecording) {
-            dictation.startRecording()
-                .onSuccess {
-                    _state.update { st -> st.copy(recording = true, level = 0f) }
-                    monitorJob = viewModelScope.launch { monitorSilence() }
-                }
-                .onFailure { _state.update { st -> st.copy(message = EditorMsg.RecordFailed(it.message)) } }
-        } else {
-            monitorJob?.cancel()
-            monitorJob = null
-            transcribeCurrentSegment()
-        }
-    }
-
-    /** Beendet das Segment nach einer Sprechpause bzw. an der Maximaldauer selbst. */
-    private suspend fun monitorSilence() {
-        val ended = silence.awaitSegmentEnd(
-            isRecording = { dictation.isRecording },
-            amplitude = dictation::currentAmplitude,
-            onLevel = { level -> _state.update { it.copy(level = level) } },
-        )
-        if (ended) {
-            monitorJob = null
-            transcribeCurrentSegment()
-        }
-    }
-
-    private fun transcribeCurrentSegment() {
-        if (!dictation.isRecording) return
-        _state.update { st -> st.copy(recording = false, transcribing = true, level = 0f) }
+    private fun clearResolvedConflict() {
+        if (_state.value.conflict == null) return
         viewModelScope.launch {
-            dictation.stopAndTranscribe(bookId, pageId)
-                .onSuccess { text ->
-                    _state.update { st -> st.copy(transcribing = false) }
-                    if (text.isNotBlank()) deliverText(text)
-                }
-                .onFailure {
-                    _state.update { st -> st.copy(
-                        transcribing = false,
-                        message = EditorMsg.TranscribeFailed(it.toUiError()),
-                    ) }
-                }
+            if (repo.openConflict(pageId) != null) return@launch
+            _state.update { st -> if (st.conflict?.resolving == true) st else st.copy(conflict = null) }
         }
     }
 
     /**
      * Beide Konflikt-Fassungen (lokal vs. Server) als Klartext für die
-     * Vergleichsansicht im Dialog laden. Schlägt das Laden fehl, bleiben die
-     * Vorschau-Felder null und [EditorUiState.conflictPreviewFailed] ist gesetzt
-     * (Dialog zeigt „Vorschau nicht verfügbar" + „Erneut laden").
+     * Vergleichsansicht im Dialog laden.
      */
     private fun loadConflictPreviews() {
-        _state.update { st -> st.copy(conflictLoading = true, conflictPreviewFailed = false) }
+        updateConflict { it.copy(preview = ConflictPreviewUi.Loading) }
         viewModelScope.launch {
-            repo.conflictPreview(pageId)
-                .onSuccess { p ->
-                    _state.update { st -> st.copy(
-                        conflictLocalText = p.local,
-                        conflictServerText = p.server,
-                        conflictLoading = false,
-                    ) }
-                }
-                .onFailure { _state.update { st -> st.copy(conflictLoading = false, conflictPreviewFailed = true) } }
+            val preview = repo.conflictPreview(pageId)
+                .map { ConflictPreviewUi.Ready(it.local, it.server) }
+                .getOrDefault(ConflictPreviewUi.Failed)
+            updateConflict { it.copy(preview = preview) }
         }
     }
 
     /** „Erneut laden" im Konflikt-Dialog nach fehlgeschlagener Vorschau. */
     fun retryConflictPreview() {
-        if (!_state.value.conflictLoading) loadConflictPreviews()
+        if (_state.value.conflict?.preview !is ConflictPreviewUi.Loading) loadConflictPreviews()
     }
 
     /**
@@ -516,31 +483,26 @@ class EditorViewModel(
      * schon eine (Doppel-Tipp) → nichts tun. Nur Main-Thread.
      */
     private fun beginResolve(): Boolean {
-        if (_state.value.resolving) return false
-        _state.update { st -> st.copy(resolving = true) }
+        val c = _state.value.conflict ?: return false
+        if (c.resolving) return false
+        updateConflict { it.copy(resolving = true) }
         return true
+    }
+
+    private fun resolveFailed(e: Throwable) {
+        updateConflict { it.copy(resolving = false) }
+        _state.update { st -> st.copy(message = EditorMsg.LoadFailed(e.toUiError())) }
     }
 
     fun resolveConflictWithServer(onApplied: (html: String) -> Unit) {
         if (!beginResolve()) return
         viewModelScope.launch {
-            repo.resolveWithServerVersion(pageId, bookId)
+            repo.resolveWithServerVersion(pageId)
                 .onSuccess { page ->
-                    lastConflict = null
-                    _state.update { st -> st.copy(
-                        conflict = null,
-                        hasOpenConflict = false,
-                        conflictLocalText = null,
-                        conflictServerText = null,
-                        conflictPreviewFailed = false,
-                        resolving = false,
-                        message = EditorMsg.ServerResolved,
-                    ) }
+                    _state.update { st -> st.copy(conflict = null, message = EditorMsg.ServerResolved) }
                     onApplied(page.html ?: "<p><br></p>")
                 }
-                .onFailure { e ->
-                    _state.update { st -> st.copy(resolving = false, message = EditorMsg.LoadFailed(e.toUiError())) }
-                }
+                .onFailure(::resolveFailed)
         }
     }
 
@@ -552,46 +514,23 @@ class EditorViewModel(
     fun resolveConflictWithLocal() {
         if (!beginResolve()) return
         viewModelScope.launch {
-            repo.resolveWithLocalVersion(pageId, bookId)
-                .onSuccess {
-                    lastConflict = null
-                    _state.update { st -> st.copy(
-                        conflict = null,
-                        hasOpenConflict = false,
-                        conflictLocalText = null,
-                        conflictServerText = null,
-                        conflictPreviewFailed = false,
-                        resolving = false,
-                        message = EditorMsg.LocalResolved,
-                    ) }
-                }
-                .onFailure { e ->
-                    _state.update { st -> st.copy(resolving = false, message = EditorMsg.LoadFailed(e.toUiError())) }
-                }
+            repo.resolveWithLocalVersion(pageId)
+                .onSuccess { _state.update { st -> st.copy(conflict = null, message = EditorMsg.LocalResolved) } }
+                .onFailure(::resolveFailed)
         }
     }
 
-    /**
-     * Dialog schliessen, aber den offenen Konflikt-Hinweis (Topbar) bewusst behalten.
-     * Während einer laufenden Auflösung bleibt er offen.
-     */
-    fun dismissConflict() {
-        if (_state.value.resolving) return
-        _state.update { st -> st.copy(conflict = null) }
-    }
+    /** Dialog schliessen, der Hinweis in der Topbar bleibt. Während einer Auflösung bleibt er offen. */
+    fun dismissConflict() = updateConflict { if (it.resolving) it else it.copy(dialogOpen = false) }
 
     /** Den weggetippten Konflikt-Dialog über den Topbar-Hinweis erneut öffnen. */
     fun reopenConflict() {
-        lastConflict?.let {
-            _state.update { st -> st.copy(conflict = it) }
-            val st = _state.value
-            if ((st.conflictServerText == null || st.conflictPreviewFailed) && !st.conflictLoading) loadConflictPreviews()
-        }
+        updateConflict { it.copy(dialogOpen = true) }
+        if (_state.value.conflict?.preview is ConflictPreviewUi.Failed) loadConflictPreviews()
     }
 
     override fun onCleared() {
         repo.editorClosed(pageId)
-        monitorJob?.cancel()
         dictation.cancel()
         super.onCleared()
     }
@@ -614,7 +553,7 @@ class EditorViewModel(
                         bundleManager = locator.bundleManager,
                         network = locator.network,
                         settings = locator.settings,
-                        dictation = locator.dictationController(),
+                        recorder = locator.dictationController(),
                         spellcheck = locator.spellcheckClient(),
                         appScope = locator.applicationScope,
                         bookId = bookId,

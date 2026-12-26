@@ -6,11 +6,12 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import ch.schreibwerkstatt.mobile.data.db.AppDatabase
 import ch.schreibwerkstatt.mobile.data.db.ResearchOutboxEntity
+import ch.schreibwerkstatt.mobile.data.net.ApiJson
 import ch.schreibwerkstatt.mobile.data.net.NetworkClient
 import ch.schreibwerkstatt.mobile.data.net.ResearchApi
 import ch.schreibwerkstatt.mobile.data.prefs.SettingsStore
 import ch.schreibwerkstatt.mobile.data.prefs.TokenStore
-import com.jakewharton.retrofit2.converter.kotlinx.serialization.asConverterFactory
+import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -353,7 +354,7 @@ private class ResearchNetworkClient(context: Context, server: MockWebServer) :
         Retrofit.Builder()
             .baseUrl(server.url("/").newBuilder().host("127.0.0.1").build())
             .client(OkHttpClient.Builder().retryOnConnectionFailure(false).readTimeout(5, TimeUnit.SECONDS).build())
-            .addConverterFactory(jsonParser.asConverterFactory("application/json".toMediaType()))
+            .addConverterFactory(ApiJson.asConverterFactory("application/json".toMediaType()))
             .build()
             .create(ResearchApi::class.java)
     }

@@ -22,6 +22,7 @@ import java.io.IOException
  * Editor-Öffnen über [ContentRepository.loadPage]: Server-Stand wenn schnell verfügbar,
  * sonst der Cache — ohne auf Netz-Timeouts zu warten, und nie über dirty hinweg.
  */
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = android.app.Application::class)
 class ContentRepositoryLoadPageTest {
@@ -39,7 +40,7 @@ class ContentRepositoryLoadPageTest {
             .allowMainThreadQueries().build()
         api = FakeContentApi()
         val settings = SettingsStore(ctx).apply { setServerBaseUrl("http://test") }
-        repo = ContentRepository(db, FakeNetworkClient(ctx, api), settings)
+        repo = ContentRepository(db, FakeNetworkClient(ctx, api), settings, java.io.File(ctx.filesDir, "rescue"))
         api.pageResponder = { PageDto(id = it, name = "S", html = "<p>server</p>", updated_at = "t1") }
     }
 

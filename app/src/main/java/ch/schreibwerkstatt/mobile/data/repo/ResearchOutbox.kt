@@ -4,7 +4,7 @@ import ch.schreibwerkstatt.mobile.data.db.AppDatabase
 import ch.schreibwerkstatt.mobile.data.db.ResearchOutboxEntity
 import ch.schreibwerkstatt.mobile.data.net.ApiJson
 import ch.schreibwerkstatt.mobile.data.net.NetworkClient
-import ch.schreibwerkstatt.mobile.data.net.isTransientStatus
+import ch.schreibwerkstatt.mobile.data.net.Delivery
 import ch.schreibwerkstatt.mobile.data.net.parseApiError
 import ch.schreibwerkstatt.mobile.data.net.dto.CreateResearchRequest
 import ch.schreibwerkstatt.mobile.data.net.dto.ResearchScrapeRequest
@@ -177,11 +177,12 @@ class ResearchOutbox(
         return Step.Next
     }
 
-    private suspend fun rejected(row: ResearchOutboxEntity, status: Int, code: String?): Step = when {
-        status == 401 -> Step.Unauthorized
-        status == 429 -> Step.Offline
-        isTransientStatus(status) -> Step.Skip
-        else -> {
+    private suspend fun rejected(row: ResearchOutboxEntity, status: Int, code: String?): Step = when (Delivery.of(status)) {
+        Delivery.UNAUTHORIZED -> Step.Unauthorized
+        Delivery.THROTTLED -> Step.Offline
+        Delivery.RETRY_LATER -> Step.Skip
+        // ACCEPTED heisst hier: 2xx ohne brauchbaren Body — wie eine Abweisung sichtbar machen.
+        Delivery.ACCEPTED, Delivery.REJECTED -> {
             dao.setStatus(row.localId, ResearchOutboxEntity.STATUS_FAILED, code ?: "HTTP $status")
             Step.Next
         }

@@ -39,6 +39,17 @@ sealed interface SaveResult {
     ) : SaveResult
 }
 
+/**
+ * Das Wiederherstellen einer Revision wurde abgelehnt (409), weil der Abschnitt inzwischen
+ * anderswo gespeichert wurde. Nichts geschrieben; der Nutzer entscheidet.
+ */
+class RestoreConflictException(
+    /** Stempel des fremden Stands; mit ihm gilt die Bestätigung genau für diesen Stand. */
+    val serverUpdatedAt: String,
+    /** Wer gespeichert hat: Gerätename beim eigenen Konto, sonst Name; null = unbekannt. */
+    val serverEditor: String?,
+) : RuntimeException("HTTP 409 PAGE_CONFLICT")
+
 /** Beide Fassungen eines Seiten-Konflikts als Klartext für die Vergleichsansicht. */
 data class ConflictPreview(
     /** Lokale, noch nicht durchgesetzte Änderung. */

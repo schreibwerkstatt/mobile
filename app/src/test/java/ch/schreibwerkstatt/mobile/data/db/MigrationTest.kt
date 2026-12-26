@@ -188,6 +188,31 @@ class MigrationTest {
         }
     }
 
+    @Test fun `8 to 9 keeps pages and rebuilds the search index for umlauts`() = runTest {
+        createFromSchema(8).use { db ->
+            db.execSQL(
+                "INSERT INTO pages (id, bookId, chapterId, name, html, plain, updatedAt, dirty, baseHtml) " +
+                    "VALUES (10, 1, NULL, 'S', '<p>Ärger</p>', 'Ärger', 't0', 1, '<p>basis</p>')"
+            )
+        }
+
+        val db = Room.databaseBuilder(ctx, AppDatabase::class.java, dbName)
+            .addMigrations(*ALL_MIGRATIONS).allowMainThreadQueries().build()
+        try {
+            db.pageDao().byId(10)!!.let {
+                assertEquals("<p>Ärger</p>", it.html)
+                assertTrue(it.dirty)
+                assertEquals(false, it.needsRefresh)
+            }
+            assertEquals(listOf(10L), db.pageDao().searchContent(1, "ärg*").map { it.id })
+            // Die Index-Trigger müssen die Migration überleben.
+            db.pageDao().upsert(PageEntity(id = 11, bookId = 1, name = "T", plain = "Übermut"))
+            assertEquals(listOf(11L), db.pageDao().searchContent(1, "über*").map { it.id })
+        } finally {
+            db.close()
+        }
+    }
+
     /** Legt die DB im Stand von [version] laut `app/schemas/…/<version>.json` an. */
     private fun createFromSchema(version: Int): SQLiteDatabase {
         val file = File("schemas/${AppDatabase::class.java.name}/$version.json")

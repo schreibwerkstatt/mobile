@@ -1,5 +1,6 @@
 package ch.schreibwerkstatt.mobile.ui.editor
 
+import ch.schreibwerkstatt.mobile.data.quietly
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.os.Handler
@@ -109,7 +110,7 @@ internal fun EditorWebView(
                         val url = request.url
                         if (url.scheme == "https" && url.host == APP_ORIGIN_HOST) return false
                         if (url.scheme == "https" || url.scheme == "http") {
-                            runCatching {
+                            quietly {
                                 context.startActivity(
                                     Intent(Intent.ACTION_VIEW, url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                 )

@@ -2,6 +2,89 @@
 
 Neueste oben. Je Abschnitt: was sich geändert hat, und was ein Client tun **muss** (Bruch, Frist) bzw. tun **darf** (neues Feld, neuer Weg). Regeln: [README.md](README.md).
 
+## api 22 · editorApi 1
+
+Editor-Bundle, nur additiv:
+
+- **Neu `handle.onSaveFailed(cb)`** (optional, Abmelde-Funktion zurück): meldet `{ pageId, name, html, error }`, wenn `savePage` beim letzten Sichern ablehnt: beim Wechsel per `setPage` auf einen anderen Abschnitt und in `destroy()` (vor dem Erfüllen seines Promise). Dafür gibt es keinen Neuversuch, der Text wäre sonst weg.
+- **`replaceContent` gibt auch während einer laufenden Komposition `false` zurück** (IME, Android-Tastatur). Bedeutung wie bisher: nichts geändert, der nächste Save bringt eine neue Merge-Antwort.
+- **`replaceContent` erhält ein gerade getipptes Leerzeichen am Absatzende** und den Caret am Anfang einer weichen Zeile.
+- **`destroy()` sichert auch, was während seines letzten Saves getippt wurde**, und nimmt alle Listener vom Container.
+- **Einfügen vereinheitlicht Zeilenenden** (`\r\n`, `\r` → `\n`); in WebKit blieb sonst ein unsichtbares `\r` im Text.
+- **ETag von `GET /content/editor-bundle.zip` hängt nur noch am Inhalt.** Ein Server-Release ohne Änderung am Bundle antwortet `304`; `sourceCommit` im gecachten `bundle-manifest.json` nennt dann den Stand des letzten Downloads.
+- Das Bundle enthält keine Fremdbibliotheken der Web-App mehr (`js/vendor/`, `js/lazy-libs.js`, `js/utils.js`).
+
+**Clients müssen:** nichts. **Clients dürfen:** `onSaveFailed` abonnieren und den mitgegebenen Text selbst sichern.
+
+## api 21 · editorApi 1
+
+Erfassen aus der Browser-Erweiterung (`POST /capture`), nur additiv. Betrifft macOS und Android nicht; der Endpunkt steht darum nicht in `openapi.json`, sein Vertrag in [docs/clients.md](../docs/clients.md#dritter-client-browser-erweiterung-chrome-capture-scope).
+
+- **`POST /capture` liest optional `urls: [{ url, label }]`**, weitere Verweise des Fundstücks zusätzlich zu `url` (PDF, Permalink). `url` steht zuerst, Schreibweisen derselben Adresse werden zusammengefasst, höchstens 20 insgesamt, Label bis 300 Zeichen. Ein unbrauchbarer Eintrag → `400 INVALID_URL` (`params.max`), kein Array → `400 INVALID_FIELD` (`params.field: "urls"`).
+- **`POST /capture` liest optional den Header `Idempotency-Key`** (8–100 Zeichen `[A-Za-z0-9_-]`) wie `POST /research`: derselbe Schlüssel desselben Kontos liefert 24 h lang die erste Antwort noch einmal, mit `Idempotent-Replayed: true`. Der Speicher überlebt keinen Server-Neustart.
+- **Doppelklick-Schutz (10 Minuten):** ein Fund gilt nur noch als derselbe, wenn der vorhandene alle mitgeschickten Verweise schon trägt.
+- Form der Antwort unverändert.
+
+**Clients müssen:** nichts. **Clients dürfen:** beides immer mitschicken, ein älterer Server ignoriert es. `GET /config` ist für `capture`-Token gesperrt, `clientContract.api` dort also nicht lesbar. Ob `urls` ankam, zeigt `research_item.urls` in der Antwort: fehlt ein mitgeschickter Verweis, kennt der Server das Feld nicht.
+
+## api 20 · editorApi 1
+
+Konto in der Konfiguration, nur additiv:
+
+- **`GET /config` trägt `user`:** `{ email }` des angemeldeten Kontos oder `null`. Mit `Authorization: Bearer swd_…` ist es die Adresse des Kontos, zu dem das Token gehört. Request, Statuscodes (200/401/403) und Auth-Scope bleiben gleich. Der Server liefert das Feld schon länger, neu ist die Zusage; im Schema ist es optional.
+
+**Clients dürfen:** nach dem Koppeln mit einem neuen Token `user.email` mit der gemerkten Adresse vergleichen und wartende Änderungen bei gleichem Konto ohne Nachfrage behalten. Fehlt `user`, ist es `null` oder ist keine Adresse gemerkt, weiterhin nachfragen.
+
+## api 19 · editorApi 1
+
+Block-IDs beim Merge, nur additiv:
+
+- **Server-Merge (`PUT` mit `base_html`) verliert keine Absätze mit doppelter `data-bid` mehr.** Der Browser klont die ID beim Enter; bisher blieb pro ID nur ein Block übrig, die anderen fielen ohne `409` weg. Der Server macht die IDs von Basis und Push jetzt vor dem Merge eindeutig und bildet sie über Blockart und Text auf die IDs ab, die er selbst vergeben hat. Das gilt auch, wenn `base_html` der eigene gesendete Stand ist. Neue Absätze aus einem Push mit verlorener Antwort stehen nach dem nächsten Merge nicht mehr doppelt.
+- **`merge_conflicts` kann eine ID nennen, die der Client nicht kennt**, wenn der kollidierende Block im Push keine eigene hatte. Auswerten: leer oder nicht leer.
+- **Bundle:** `bridge.savePage` bekommt HTML mit eindeutigen, vollständigen Block-IDs, sobald der geladene Stand welche trägt. Eine unveränderte Seite löst weiterhin keinen Save aus. `replaceContent` wertet Unterschiede nur in den IDs nicht als weitergeschrieben. Signaturen bleiben gleich.
+
+**Clients dürfen:** nichts tun. `data-bid` weiterhin nie entfernen. Wer mit `mergeBlocks` aus dem Bundle selbst mergt, sollte dafür HTML aus `savePage` dieses Bundles nehmen; `mergeBlocks` gleicht die IDs nicht selbst ab.
+
+## api 18 · editorApi 1
+
+Synonyme, nur Bundle, additiv:
+
+- **`createSynonymController` kürzt lange Thesaurus-Listen**, damit die KI-Sektion ohne Scrollen sichtbar bleibt: ganze Bedeutungsgruppen in Server-Reihenfolge bis höchstens acht Wörter, die erste Gruppe immer (allein zu lang auf acht gekürzt). Darunter steht ein Knopf `.synonym-more`, der alle Gruppen zeigt; Fokus und Auswahl bleiben dabei im Editor, eine per ↑/↓ gewählte Zeile bleibt gewählt. Beim nächsten Öffnen ist die Liste wieder gekürzt. Die KI-Liste wird nie gekürzt und nur gegen die sichtbaren Thesaurus-Wörter gefiltert (nach dem Aufklappen gegen alle).
+- **Neuer, optionaler i18n-Key `synonym.moreGroups`** (Knopf-Text, de «Weitere Bedeutungen anzeigen», en «Show more meanings»). Gibt `i18n` den Key selbst zurück, weil der Host ihn nicht kennt, bleibt die Liste ungekürzt wie bisher und der Knopf erscheint nicht.
+- Optionen und Signaturen bleiben gleich; `.synonym-more` bringt sein CSS in `synonym-menu.css` selbst mit.
+
+**Clients dürfen:** `synonym.moreGroups` in ihre an `createSynonymController` gereichten Strings aufnehmen, dann kürzt der Picker. Ohne den Key bleibt alles wie bisher.
+
+## api 17 · editorApi 1
+
+Gleichzeitiges Bearbeiten, nur additiv:
+
+- **`POST /content/pages/{page_id}/revisions/{rev_id}/restore` liest optional `expected_updated_at`** (Stempel des Abschnitts, wie der User ihn sah). Hat inzwischen jemand anders gespeichert → `409 PAGE_CONFLICT` in derselben Form wie beim `PUT /content/pages/{page_id}`, nichts geschrieben. Ohne Stempel überschreibt der Restore wie bisher. Kein gültiger String → `400 INVALID_EXPECTED_UPDATED_AT`.
+- **Server-Merge (`PUT` mit `base_html`) erkennt die Wiederholung:** derselbe Push (gleiche `save_id`) nach verlorener Antwort schreibt nichts und antwortet `200` mit `save_match: "replay"` **und** `merged: true`. `last_save_id` bleibt nach einem gemergten Write `null`, ein Nachfolger mit dieser Kennung in `own_save_ids` läuft weiter durch den Merge.
+- **Block-Merge auf Wort-Ebene:** ändern beide Seiten denselben Absatz an verschiedenen Stellen, mergt der Server still (`merged: true`) statt `409` mit `merge_conflicts`. Nur überlappende Änderungen bleiben Kollision. Loser Text ausserhalb von Blöcken geht im Merge nicht mehr verloren. Gleiches gilt im Bundle (`mergeBlocks`, Signatur und Rückgabeform unverändert; ein Eintrag kann `tag: '#text'` tragen).
+- **Body-Push ohne `expected_updated_at`** bleibt erlaubt, wird aber als `PAGE_SAVE_UNGUARDED` geloggt.
+
+**Clients dürfen:** beim Restore den Stempel mitschicken und auf `409` nachfragen («inzwischen geändert – trotzdem wiederherstellen?», erzwingen = ohne Stempel). Eine `replay`-Antwort mit `merged: true` wie eine Merge-Antwort behandeln (`html` übernehmen). Ignorieren bleibt korrekt.
+
+## api 16 · editorApi 1
+
+Synonyme, nur additiv:
+
+- **`GET /openthesaurus/synonyms` schreibt für Schweizer Bücher auf ss um** — dieselbe Regel wie die KI-Synonyme (`POST /jobs/synonym`): deutsches Buch mit Region CH/LI, dessen Text kein ß enthält. Wort und Hinweis werden umgeschrieben; fallen danach zwei Einträge oder ein Eintrag und das Suchwort zusammen, bleibt nur der erste. `gruppe` bleibt erhalten.
+- **`word` über 120 Zeichen** antwortet `200` mit leerer Liste, ohne Anfrage an OpenThesaurus (bisher wurde jeder String weitergereicht). Gleicher Deckel wie `POST /jobs/synonym`.
+- **Bundle:** `createSynonymController` öffnet auf ⌘⇧S den Picker direkt (das Zwischenmenü «Synonyme für …» entfällt, Thesaurus und KI laden sofort), bedient ihn mit ↑/↓ + Enter, stoppt Escape beim Picker (erreicht den Host nicht mehr) und ersetzt nichts, wenn an der Stelle inzwischen nicht mehr das Wort steht. Der Hotkey wirkt auch in Fenstern unter 768 px Breite, der Picker richtet sich am sichtbaren Band aus. Optionen und Signaturen bleiben gleich; die Klasse `.synonym-menu` bleibt im CSS.
+
+**Clients dürfen:** nichts tun. Der i18n-Schlüssel `synonym.menu.searchFor` wird nicht mehr abgefragt; ein Client, der Escape bei offenem Picker selbst abfängt, sieht es nicht mehr.
+
+## api 15 · editorApi 1
+
+Ideen, nur additiv:
+
+- **`Idee` trägt `due_date`:** optionale Fälligkeit als Kalendertag `YYYY-MM-DD` (ohne Uhrzeit und Zeitzone), `null` = ohne Termin. So stehen alle bestehenden Ideen da.
+- **`POST /ideen` und `PATCH /ideen/{id}` lesen `due_date`** (optional). Im PATCH entfernt `null` den Termin; Stufe, Ort und Board-Rang (`sort_order`) bleiben unberührt. Ein ungültiger Tag antwortet `400 INVALID_DUE_DATE`.
+
+**Clients dürfen:** die Fälligkeit anzeigen, setzen und danach sortieren. Die Web-App markiert eine offene Idee mit Termin vor heute als überfällig. Ignorieren bleibt korrekt.
+
 ## api 14 · editorApi 1
 
 Ideen, additiv plus eine Klarstellung der Reihenfolge:

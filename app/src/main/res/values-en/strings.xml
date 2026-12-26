@@ -30,6 +30,15 @@
         <item quantity="other">This device has %d changes that have not yet been sent to the previous server. Switching servers will discard them.</item>
     </plurals>
     <string name="pairing_discard_confirm">Discard and pair</string>
+    <string name="pairing_other_token_title">Different access token</string>
+    <plurals name="pairing_other_token_text">
+        <item quantity="one">This device has %d change that has not been sent yet. If the new token belongs to the same account, it will be sent now. With a different account it will be lost.</item>
+        <item quantity="other">This device has %d changes that have not been sent yet. If the new token belongs to the same account, they will be sent now. With a different account they will be lost.</item>
+    </plurals>
+    <string name="pairing_other_token_same">Same account</string>
+    <string name="pairing_other_token_other">Different account: discard</string>
+    <string name="pairing_error_url_invalid">This is not a valid server address.</string>
+    <string name="pairing_error_token_chars">The token contains invalid characters. Please copy it again in full.</string>
     <string name="pairing_demo_button">Try the demo</string>
     <string name="pairing_demo_hint">No server of your own yet? This pairs the app with the public demo instance. Its contents are visible to everyone and are reset regularly.</string>
     <string name="pairing_error_url_scheme">URL must start with http:// or https://</string>
@@ -76,7 +85,6 @@
     <string name="settings_theme_dark">Dark</string>
 
     <!-- Settings: sync -->
-    <string name="settings_sync_status">Status</string>
     <string name="settings_sync_online">Online</string>
     <string name="settings_sync_offline">Offline</string>
     <string name="settings_sync_all_synced">Everything synced</string>
@@ -84,6 +92,7 @@
         <item quantity="one">%d change waiting to sync</item>
         <item quantity="other">%d changes waiting to sync</item>
     </plurals>
+    <string name="settings_sync_failed">Sync failed: %1$s</string>
     <string name="settings_sync_now">Sync now</string>
     <string name="settings_sync_running">Syncing…</string>
     <string name="settings_background_sync">Background sync</string>
@@ -185,6 +194,9 @@
     <string name="history_restore_unsynced_title">Unsynced changes will be lost</string>
     <string name="history_restore_unsynced_message">The local changes to this section could not be sent to the server (offline, conflict or locked). Restoring will discard them.</string>
     <string name="history_restore_anyway">Restore anyway</string>
+    <string name="history_restore_conflict_title">Section has changed in the meantime</string>
+    <string name="history_restore_conflict_message_by">The section has been saved since your last copy (%1$s). Restoring replaces that newer text; it stays in the history as a version.</string>
+    <string name="history_restore_conflict_message">The section has been saved elsewhere since your last copy. Restoring replaces that newer text; it stays in the history as a version.</string>
     <string name="history_restore_offline">Restoring is only possible online.</string>
 
     <!-- Diary / calendar -->
@@ -332,6 +344,8 @@
     <string name="stt_error_upstream">The speech service is not reachable.</string>
     <string name="stt_error_no_access">No access to this book.</string>
     <!-- Vom Server dauerhaft abgelehnte Änderungen -->
+    <string name="save_unsecured_title">Text not saved</string>
+    <string name="save_unsecured_text">Your latest changes in “%1$s” could not be stored on this device. Its storage may be full. Free up space and try again. Until then, the changes will be lost if the app is closed.</string>
     <string name="editor_msg_rejected">Not saved on the server: %1$s Your text stays on this device.</string>
     <plurals name="sync_rejected">
         <item quantity="one">%d change rejected by the server – see Settings</item>

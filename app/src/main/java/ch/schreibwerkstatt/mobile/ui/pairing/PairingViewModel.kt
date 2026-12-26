@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 const val DEFAULT_SERVER_URL = "https://schreibwerkstatt.app"
 const val TOKEN_PREFIX = "swd_"
@@ -32,7 +33,28 @@ sealed interface PairingError {
     data class TokenPrefix(val prefix: String) : PairingError
     data object Unauthorized : PairingError
     data class Unreachable(val detail: String) : PairingError
+    /** Keine gültige Adresse (Leerzeichen, fehlender Host …). */
+    data object UrlInvalid : PairingError
+    /** Token enthält Zeichen, die in keinem Token vorkommen (Rest einer Kopie, «…»). */
+    data object TokenInvalid : PairingError
 }
+
+/** Rückfrage vor dem Koppeln, weil noch [unsynced] Änderungen nur auf diesem Gerät liegen. */
+sealed interface PairingQuestion {
+    val unsynced: Int
+
+    /** Anderer Server: Die Änderungen passen dort nicht (IDs sind serverlokal). */
+    data class OtherServer(override val unsynced: Int) : PairingQuestion
+
+    /**
+     * Gleicher Server, neues Token, und es ist nicht als dasselbe Konto erkennbar: Nur der
+     * Nutzer weiss, ob die Änderungen damit gesendet werden dürfen.
+     */
+    data class OtherToken(override val unsynced: Int) : PairingQuestion
+}
+
+/** Antwort auf [PairingQuestion]: lokale Änderungen behalten und senden oder verwerfen. */
+enum class LocalChanges { KEEP, DISCARD }
 
 data class PairingUiState(
     val serverUrl: String = DEFAULT_SERVER_URL,
@@ -40,12 +62,8 @@ data class PairingUiState(
     val deviceName: String = "",
     val error: PairingError? = null,
     val busy: Boolean = false,
-    /**
-     * Wechsel auf einen anderen Server würde so viele noch nicht übertragene lokale
-     * Änderungen verwerfen → der Screen fragt nach, bevor [PairingViewModel.couple]
-     * mit `discardConfirmed = true` erneut läuft.
-     */
-    val confirmDiscard: Int? = null,
+    /** Offene Rückfrage; die Antwort geht an [PairingViewModel.couple]. */
+    val question: PairingQuestion? = null,
     /**
      * Einmal-Ereignis: Pairing erfolgreich. Der Screen navigiert darauf in einem
      * LaunchedEffect weiter — das ViewModel ruft keine UI-Lambdas auf (die hielten
@@ -113,7 +131,7 @@ class PairingViewModel(
         couple()
     }
 
-    fun dismissDiscard() { _state.value = _state.value.copy(confirmDiscard = null) }
+    fun dismissQuestion() { _state.value = _state.value.copy(question = null) }
 
     fun onServerUrlChange(v: String) {
         handle[KEY_SERVER_URL] = v
@@ -129,14 +147,17 @@ class PairingViewModel(
      * URL + Token prüfen, Token gegen den Server verifizieren und bei Erfolg
      * speichern. Nur bei Erfolg wird [PairingUiState.paired] gesetzt.
      *
-     * Die Server-URL wird erst nach erfolgreicher Verifikation übernommen. Ist es ein
-     * ANDERER Server als bisher, wird der lokale Cache samt Queue geleert (Seiten-IDs
-     * sind serverlokal) — liegen dort noch ungesendete Änderungen, erst nach
-     * Rückfrage ([PairingUiState.confirmDiscard]).
+     * Die Server-URL wird erst nach erfolgreicher Verifikation übernommen. Bei einem
+     * anderen Server oder einem anderen Token als zuletzt wird der lokale Cache samt Queues
+     * geleert: IDs sind serverlokal, und die Daten könnten einem anderen Konto gehören. Nennt
+     * der Server für das neue Token dasselbe Konto wie bei der letzten Kopplung, bleibt alles.
+     * Liegen noch ungesendete Änderungen da, entscheidet zuerst der Nutzer
+     * ([PairingUiState.question] → [localChanges]).
      */
-    fun couple(discardConfirmed: Boolean = false) {
+    fun couple(localChanges: LocalChanges? = null) {
         val rawUrl = _state.value.serverUrl.trim()
-        val token = _state.value.token.trim()
+        // Beim Kopieren umbrochene Token wieder zusammensetzen.
+        val token = _state.value.token.filterNot(Char::isWhitespace)
 
         if (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) {
             _state.value = _state.value.copy(error = PairingError.UrlScheme)
@@ -147,23 +168,39 @@ class PairingViewModel(
             return
         }
 
+        if (token.any { it !in '!'..'~' }) {
+            _state.value = _state.value.copy(error = PairingError.TokenInvalid)
+            return
+        }
+
         val normalized = SettingsStore.normalizeBaseUrl(rawUrl)
+        if (normalized.toHttpUrlOrNull() == null) {
+            _state.value = _state.value.copy(error = PairingError.UrlInvalid)
+            return
+        }
         handle[KEY_SERVER_URL] = normalized
-        _state.value = _state.value.copy(serverUrl = normalized, busy = true, error = null, confirmDiscard = null)
+        _state.value = _state.value.copy(serverUrl = normalized, busy = true, error = null, question = null)
 
         viewModelScope.launch {
             when (val r = network.verifyToken(normalized, token)) {
                 is VerifyResult.Ok -> {
                     val previous = settings.serverBaseUrlOnce()
-                    if (previous != null && previous != normalized) {
+                    val otherServer = previous != null && previous != normalized
+                    val sameAccount = r.account != null && r.account == settings.account()
+                    val otherToken = previous != null && !tokenStore.wasLastToken(token) && !sameAccount
+                    if (otherServer || otherToken) {
                         val unsynced = repo.unsyncedCount()
-                        if (unsynced > 0 && !discardConfirmed) {
-                            _state.value = _state.value.copy(busy = false, confirmDiscard = unsynced)
+                        if (unsynced > 0 && localChanges == null) {
+                            val question = if (otherServer) PairingQuestion.OtherServer(unsynced)
+                            else PairingQuestion.OtherToken(unsynced)
+                            _state.value = _state.value.copy(busy = false, question = question)
                             return@launch
                         }
-                        repo.clearLocalData()
+                        // Behalten geht nur am selben Server.
+                        if (otherServer || localChanges != LocalChanges.KEEP) repo.clearLocalData()
                     }
                     settings.setServerBaseUrl(normalized)
+                    settings.setAccount(r.account)
                     val label = _state.value.deviceName.ifBlank { "Android" }
                     tokenStore.save(token, label)
                     _state.value = _state.value.copy(busy = false, paired = true)
@@ -171,7 +208,7 @@ class PairingViewModel(
                 is VerifyResult.Unauthorized ->
                     _state.value = _state.value.copy(busy = false, error = PairingError.Unauthorized)
                 is VerifyResult.Failed ->
-                    _state.value = _state.value.copy(busy = false, error = PairingError.Unreachable(r.message ?: ""))
+                    _state.value = _state.value.copy(busy = false, error = PairingError.Unreachable(r.message))
             }
         }
     }

@@ -76,4 +76,6 @@
     <string name="ideen_shortcut_long">Capture idea</string>
     <string name="ideen_share_label">As idea</string>
     <string name="ideen_tile_label">Idea</string>
+    <string name="ideen_discard_title">Discard idea?</string>
+    <string name="ideen_discard_confirm">Discard</string>
 </resources>

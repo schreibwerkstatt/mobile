@@ -45,7 +45,7 @@ interface PageDao {
     suspend fun updateHtml(id: Long, html: String, plain: String?, dirty: Boolean)
 
     /** Server-Stand übernehmen. [baseHtml] = Basis des nächsten Pushs, im Normalfall = [html]. */
-    @Query("UPDATE pages SET html = :html, plain = :plain, updatedAt = :updatedAt, name = :name, baseHtml = :baseHtml, dirty = 0 WHERE id = :id")
+    @Query("UPDATE pages SET html = :html, plain = :plain, updatedAt = :updatedAt, name = :name, baseHtml = :baseHtml, dirty = 0, needsRefresh = 0 WHERE id = :id")
     suspend fun applyServerVersion(id: Long, html: String?, plain: String?, updatedAt: String?, name: String?, baseHtml: String?)
 
     /**
@@ -63,9 +63,16 @@ interface PageDao {
     @Query("DELETE FROM pages WHERE id IN (:ids) AND dirty = 0")
     suspend fun deleteCleanByIds(ids: List<Long>)
 
-    /** Nicht-dirty Seiten eines Buchs, die im Server-Baum fehlen (Abgleich bei gedeckeltem `deleted`). */
-    @Query("DELETE FROM pages WHERE bookId = :bookId AND dirty = 0 AND id NOT IN (:keepIds)")
-    suspend fun deleteCleanMissing(bookId: Long, keepIds: List<Long>)
+    /** Alle gecachten Abschnitte eines Buchs (Abgleich mit dem Server-Baum). */
+    @Query("SELECT id FROM pages WHERE bookId = :bookId")
+    suspend fun idsForBook(bookId: Long): List<Long>
+
+    /** Vom Pull ausgelassen: später einzeln nachholen. */
+    @Query("UPDATE pages SET needsRefresh = 1 WHERE id IN (:ids)")
+    suspend fun markNeedsRefresh(ids: List<Long>)
+
+    @Query("SELECT id FROM pages WHERE bookId = :bookId AND needsRefresh = 1 AND dirty = 0")
+    suspend fun needingRefresh(bookId: Long): List<Long>
 
     /**
      * Volltextsuche im Seiteninhalt eines Buchs via FTS4 (`pages_fts` MATCH).
@@ -155,9 +162,19 @@ interface PendingWriteDao {
     @Query("UPDATE pending_writes SET sentAt = :sentAt WHERE localId = :localId AND sentAt IS NULL")
     suspend fun markSent(localId: Long, sentAt: Long)
 
-    /** Abschnitte mit irgendeinem Queue-Eintrag. */
-    @Query("SELECT COUNT(DISTINCT pageId) FROM pending_writes")
-    suspend fun countPages(): Int
+    /**
+     * Alles, was noch nicht am Server ist (jeder Status): Abschnitte, neue Ideen,
+     * Ideen-Änderungen und Recherche-Fundstücke.
+     */
+    @Query(
+        """
+        SELECT (SELECT COUNT(DISTINCT pageId) FROM pending_writes) +
+               (SELECT COUNT(*) FROM pending_ideas) +
+               (SELECT COUNT(*) FROM pending_idea_changes) +
+               (SELECT COUNT(*) FROM research_outbox)
+        """
+    )
+    fun observeUnsynced(): Flow<Int>
 
     @Query("SELECT COUNT(DISTINCT pageId) FROM pending_writes WHERE status IN (:statuses)")
     fun observeCount(statuses: List<String>): Flow<Int>
@@ -183,10 +200,6 @@ interface PendingWriteDao {
 
     @Query("DELETE FROM pending_writes WHERE localId = :localId")
     suspend fun delete(localId: Long)
-
-    /** Beim Queuen einer neuen Version ältere Pending-Writes derselben Seite zusammenfassen. */
-    @Query("DELETE FROM pending_writes WHERE pageId = :pageId AND status = :status")
-    suspend fun deletePendingForPage(pageId: Long, status: String = PendingWriteEntity.STATUS_PENDING)
 
     /**
      * ALLE Queue-Einträge einer Seite entfernen (jeden Status). Bei Konfliktauflösung
@@ -224,9 +237,6 @@ interface ResearchOutboxDao {
     @Query("SELECT * FROM research_outbox WHERE bookId = :bookId ORDER BY createdAt DESC, localId DESC")
     fun observeForBook(bookId: Long): Flow<List<ResearchOutboxEntity>>
 
-    @Query("SELECT COUNT(*) FROM research_outbox")
-    suspend fun countAll(): Int
-
     @Query("SELECT imagePath FROM research_outbox WHERE imagePath IS NOT NULL")
     suspend fun imagePaths(): List<String>
 
@@ -260,9 +270,6 @@ interface PendingIdeaDao {
     @Query("SELECT * FROM pending_ideas WHERE bookId = :bookId ORDER BY createdAt DESC, localId DESC")
     fun observeForBook(bookId: Long): Flow<List<PendingIdeaEntity>>
 
-    @Query("SELECT COUNT(*) FROM pending_ideas")
-    suspend fun countAll(): Int
-
     @Query("SELECT COUNT(*) FROM pending_ideas WHERE status = :status")
     suspend fun count(status: String = PendingIdeaEntity.STATUS_PENDING): Int
 
@@ -293,9 +300,6 @@ interface PendingIdeaChangeDao {
 
     @Query("SELECT * FROM pending_idea_changes WHERE bookId = :bookId")
     fun observeForBook(bookId: Long): Flow<List<PendingIdeaChangeEntity>>
-
-    @Query("SELECT COUNT(*) FROM pending_idea_changes")
-    suspend fun countAll(): Int
 
     @Query("SELECT COUNT(*) FROM pending_idea_changes WHERE status = 'pending'")
     suspend fun pendingCount(): Int

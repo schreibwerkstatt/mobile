@@ -15,3 +15,12 @@ inline fun <T> resultOf(block: () -> T): Result<T> =
     } catch (e: Throwable) {
         Result.failure(e)
     }
+
+/** Aufräumen, dessen Fehlschlag niemanden interessiert (Recorder freigeben, Callback abmelden …). */
+inline fun quietly(block: () -> Unit) {
+    try {
+        block()
+    } catch (_: Exception) {
+        // bewusst ignoriert
+    }
+}

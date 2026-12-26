@@ -1,5 +1,6 @@
 package ch.schreibwerkstatt.mobile.ui.research
 
+import androidx.core.net.toUri
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -139,6 +140,6 @@ const val RESEARCH_URL_MAX = 2000
 fun isValidResearchUrl(normalized: String): Boolean {
     if (normalized.isEmpty()) return true
     if (normalized.length > RESEARCH_URL_MAX) return false
-    val uri = runCatching { Uri.parse(normalized) }.getOrNull() ?: return false
+    val uri = runCatching { normalized.toUri() }.getOrNull() ?: return false
     return (uri.scheme.equals("http", true) || uri.scheme.equals("https", true)) && !uri.host.isNullOrBlank()
 }

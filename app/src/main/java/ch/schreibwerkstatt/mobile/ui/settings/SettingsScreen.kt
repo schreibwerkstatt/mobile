@@ -1,15 +1,17 @@
 package ch.schreibwerkstatt.mobile.ui.settings
 
+import androidx.compose.ui.platform.LocalResources
 import android.content.Intent
 import android.os.Build
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -23,28 +25,32 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -53,7 +59,10 @@ import ch.schreibwerkstatt.mobile.R
 import ch.schreibwerkstatt.mobile.data.db.RejectedWrite
 import ch.schreibwerkstatt.mobile.data.prefs.ThemeMode
 import ch.schreibwerkstatt.mobile.locator
+import ch.schreibwerkstatt.mobile.ui.components.ConfirmDialog
 import ch.schreibwerkstatt.mobile.ui.components.saveRejectionText
+import ch.schreibwerkstatt.mobile.ui.components.text
+import ch.schreibwerkstatt.mobile.ui.components.toUiError
 import ch.schreibwerkstatt.mobile.update.UpdateState
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -65,14 +74,26 @@ fun SettingsScreen(
     val context = LocalContext.current
     val vm: SettingsViewModel = viewModel(factory = SettingsViewModel.factory(context.locator))
     val state by vm.state.collectAsStateWithLifecycle()
-    val online by context.locator.syncCoordinator.online.collectAsStateWithLifecycle()
-    val pendingCount by context.locator.syncCoordinator.pendingCount.collectAsStateWithLifecycle()
-    val rejected by context.locator.syncCoordinator.rejected.collectAsStateWithLifecycle()
-    val syncing by context.locator.syncCoordinator.syncing.collectAsStateWithLifecycle()
+    val coordinator = remember(context) { context.locator.syncCoordinator }
+    val online by coordinator.online.collectAsStateWithLifecycle()
+    // Alles Unübertragene (auch Ideen, Recherche, Konflikte) — nicht nur wartende Abschnitte.
+    val unsynced by coordinator.unsyncedCount.collectAsStateWithLifecycle()
+    val rejected by coordinator.rejected.collectAsStateWithLifecycle()
+    val syncing by coordinator.syncing.collectAsStateWithLifecycle()
+    val syncError by coordinator.syncError.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+    val syncErrorText = syncError?.let { stringResource(R.string.settings_sync_failed, it.toUiError().text()) }
+    LaunchedEffect(syncError) {
+        syncErrorText?.let {
+            snackbar.showSnackbar(it)
+            coordinator.consumeSyncError()
+        }
+    }
 
     var showSignOutDialog by remember { mutableStateOf(false) }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.settings_title)) },
@@ -100,35 +121,23 @@ fun SettingsScreen(
 
             // === Editor ===
             SectionHeader(stringResource(R.string.settings_section_editor))
-            ListItem(
-                headlineContent = { Text(stringResource(R.string.settings_spellcheck)) },
-                supportingContent = {
-                    Text(
-                        stringResource(
-                            if (state.spellcheckAvailable == false) R.string.settings_spellcheck_unavailable
-                            else R.string.settings_spellcheck_hint
-                        )
-                    )
-                },
-                trailingContent = {
-                    Switch(
-                        checked = state.spellcheck,
-                        onCheckedChange = vm::setSpellcheck,
-                        // Bietet der Server LanguageTool nicht an, bleibt der Schalter
-                        // wirkungslos — dann gar nicht erst bedienbar machen.
-                        enabled = state.spellcheckAvailable != false,
-                    )
-                },
+            SwitchItem(
+                title = stringResource(R.string.settings_spellcheck),
+                hint = stringResource(
+                    if (state.spellcheckAvailable == false) R.string.settings_spellcheck_unavailable
+                    else R.string.settings_spellcheck_hint
+                ),
+                checked = state.spellcheck,
+                onCheckedChange = vm::setSpellcheck,
+                // Bietet der Server LanguageTool nicht an, bleibt der Schalter wirkungslos —
+                // dann gar nicht erst bedienbar machen.
+                enabled = state.spellcheckAvailable != false,
             )
-            ListItem(
-                headlineContent = { Text(stringResource(R.string.settings_swipe_history)) },
-                supportingContent = { Text(stringResource(R.string.settings_swipe_history_hint)) },
-                trailingContent = {
-                    Switch(
-                        checked = state.swipeToHistory,
-                        onCheckedChange = vm::setSwipeToHistory,
-                    )
-                },
+            SwitchItem(
+                title = stringResource(R.string.settings_swipe_history),
+                hint = stringResource(R.string.settings_swipe_history_hint),
+                checked = state.swipeToHistory,
+                onCheckedChange = vm::setSwipeToHistory,
             )
             HorizontalDivider()
 
@@ -152,14 +161,16 @@ fun SettingsScreen(
                 },
                 supportingContent = {
                     Text(
-                        if (pendingCount == 0 && rejected.isEmpty()) stringResource(R.string.settings_sync_all_synced)
-                        else if (pendingCount == 0) pluralStringResource(R.plurals.settings_rejected, rejected.size, rejected.size)
-                        else pluralStringResource(R.plurals.settings_sync_pending, pendingCount, pendingCount)
+                        when (unsynced) {
+                            0 -> stringResource(R.string.settings_sync_all_synced)
+                            rejected.size -> pluralStringResource(R.plurals.settings_rejected, unsynced, unsynced)
+                            else -> pluralStringResource(R.plurals.settings_sync_pending, unsynced, unsynced)
+                        }
                     )
                 },
                 trailingContent = {
                     OutlinedButton(
-                        onClick = { context.locator.syncCoordinator.syncAllNow() },
+                        onClick = { coordinator.syncAllNow() },
                         enabled = online && !syncing,
                     ) {
                         Text(
@@ -171,15 +182,11 @@ fun SettingsScreen(
                 },
             )
             if (rejected.isNotEmpty()) RejectedWrites(rejected, onRetry = vm::retryRejected, onDiscard = vm::discardRejected)
-            ListItem(
-                headlineContent = { Text(stringResource(R.string.settings_background_sync)) },
-                supportingContent = { Text(stringResource(R.string.settings_background_sync_hint)) },
-                trailingContent = {
-                    Switch(
-                        checked = state.backgroundSync,
-                        onCheckedChange = vm::setBackgroundSync,
-                    )
-                },
+            SwitchItem(
+                title = stringResource(R.string.settings_background_sync),
+                hint = stringResource(R.string.settings_background_sync_hint),
+                checked = state.backgroundSync,
+                onCheckedChange = vm::setBackgroundSync,
             )
             HorizontalDivider()
 
@@ -219,7 +226,7 @@ fun SettingsScreen(
                 leadingContent = { Icon(Icons.Filled.Share, contentDescription = null) },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { shareDiagnostics(context, state, online, pendingCount) },
+                    .clickable { shareDiagnostics(context, state, online, unsynced) },
             )
             HorizontalDivider()
 
@@ -254,9 +261,9 @@ fun SettingsScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(stringResource(R.string.settings_signout_confirm_message))
                     // Live-Zähler: sinkt, während «Erst synchronisieren» läuft.
-                    if (pendingCount > 0) {
+                    if (unsynced > 0) {
                         Text(
-                            pluralStringResource(R.plurals.settings_signout_pending, pendingCount, pendingCount),
+                            pluralStringResource(R.plurals.settings_signout_pending, unsynced, unsynced),
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
@@ -276,9 +283,9 @@ fun SettingsScreen(
             },
             dismissButton = {
                 Row {
-                    if (pendingCount > 0) {
+                    if (unsynced > 0) {
                         TextButton(
-                            onClick = { context.locator.syncCoordinator.syncAllNow() },
+                            onClick = { coordinator.syncAllNow() },
                             enabled = online && !syncing,
                         ) {
                             Text(
@@ -304,7 +311,7 @@ private fun RejectedWrites(
     onRetry: (Long) -> Unit,
     onDiscard: (Long) -> Unit,
 ) {
-    val resources = LocalContext.current.resources
+    val resources = LocalResources.current
     var confirming by remember { mutableStateOf<Long?>(null) }
     writes.forEach { w ->
         ListItem(
@@ -327,19 +334,13 @@ private fun RejectedWrites(
         )
     }
     confirming?.let { localId ->
-        AlertDialog(
-            onDismissRequest = { confirming = null },
-            title = { Text(stringResource(R.string.settings_rejected_discard_title)) },
-            text = { Text(stringResource(R.string.settings_rejected_discard_text)) },
-            confirmButton = {
-                TextButton(
-                    onClick = { confirming = null; onDiscard(localId) },
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                ) { Text(stringResource(R.string.settings_rejected_discard)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirming = null }) { Text(stringResource(R.string.action_cancel)) }
-            },
+        ConfirmDialog(
+            title = stringResource(R.string.settings_rejected_discard_title),
+            text = stringResource(R.string.settings_rejected_discard_text),
+            confirmLabel = stringResource(R.string.settings_rejected_discard),
+            onConfirm = { confirming = null; onDiscard(localId) },
+            onDismiss = { confirming = null },
+            destructive = true,
         )
     }
 }
@@ -380,6 +381,28 @@ private fun VersionWithUpdateCheckItem() {
                 Text(stringResource(R.string.settings_check_update))
             }
         },
+    )
+}
+
+/** Einstellung mit Schalter; die ganze Zeile schaltet, TalkBack liest sie als ein Element. */
+@Composable
+private fun SwitchItem(
+    title: String,
+    hint: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true,
+) {
+    ListItem(
+        headlineContent = { Text(title) },
+        supportingContent = { Text(hint) },
+        trailingContent = { Switch(checked = checked, onCheckedChange = null, enabled = enabled) },
+        modifier = Modifier.toggleable(
+            value = checked,
+            enabled = enabled,
+            role = Role.Switch,
+            onValueChange = onCheckedChange,
+        ),
     )
 }
 
@@ -434,7 +457,7 @@ private fun shareDiagnostics(
     context: android.content.Context,
     state: SettingsUiState,
     online: Boolean,
-    pendingCount: Int,
+    unsynced: Int,
 ) {
     // Bewusst sprachneutrale Schlüssel statt @string-Texten: Die Diagnose ist ein
     // Support-Text, den der Entwickler liest — maschinenlesbar und in jeder App-Sprache
@@ -450,7 +473,7 @@ private fun shareDiagnostics(
         appendLine("device_id=${state.deviceId.ifBlank { "-" }}")
         appendLine("stt=${state.sttStatus.name.lowercase()}")
         appendLine("status=${if (online) "online" else "offline"}")
-        appendLine("pending=$pendingCount")
+        appendLine("unsynced=$unsynced")
     }
     val send = Intent(Intent.ACTION_SEND).apply {
         type = "text/plain"

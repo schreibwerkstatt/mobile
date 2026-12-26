@@ -1,5 +1,6 @@
 package ch.schreibwerkstatt.mobile.audio
 
+import ch.schreibwerkstatt.mobile.data.quietly
 import android.content.Context
 import android.media.MediaRecorder
 import android.os.Build
@@ -29,22 +30,18 @@ class DictationController(
     private val context: Context,
     private val net: NetworkClient,
     private val settings: SettingsStore,
-) {
+) : DictationRecorder {
     private var recorder: MediaRecorder? = null
     private var outputFile: File? = null
 
-    val isRecording: Boolean get() = recorder != null
+    override val isRecording: Boolean get() = recorder != null
 
     private val mime = "audio/mp4"
 
-    /**
-     * Spitzen-Amplitude (0..32767) seit dem letzten Aufruf. 0, wenn keine
-     * Aufnahme läuft. Grundlage der Stille-Erkennung im VM.
-     */
-    fun currentAmplitude(): Int =
+    override fun currentAmplitude(): Int =
         recorder?.let { runCatching { it.maxAmplitude }.getOrDefault(0) } ?: 0
 
-    fun startRecording(): Result<Unit> = runCatching {
+    override fun startRecording(): Result<Unit> = runCatching {
         check(recorder == null) { "Aufnahme läuft bereits" }
         val file = File(context.cacheDir, "dictation_${System.currentTimeMillis()}.m4a")
         @Suppress("DEPRECATION")
@@ -67,8 +64,8 @@ class DictationController(
         } catch (e: Exception) {
             // Mikrofon belegt (z.B. Telefonat) o.ä.: Recorder + angelegte Datei freigeben,
             // sonst bleibt die native Instanz bis zum GC hängen.
-            runCatching { rec.release() }
-            runCatching { file.delete() }
+            quietly { rec.release() }
+            file.delete()
             throw e
         }
         recorder = rec
@@ -76,31 +73,30 @@ class DictationController(
     }
 
     /** Aufnahme stoppen und das Segment transkribieren. Liefert den erkannten Text. */
-    suspend fun stopAndTranscribe(bookId: Long, pageId: Long?): Result<String> {
+    override suspend fun stopAndTranscribe(bookId: Long, pageId: Long?): Result<String> {
         val file = stopRecorder() ?: return Result.failure(IllegalStateException("Keine Aufnahme"))
         if (file.length() == 0L) {
             // stop() direkt nach start() wirft und hinterlässt keine gültige Datei — nichts
             // senden (der Server meldete sonst irreführend „Audioformat nicht unterstützt").
-            runCatching { file.delete() }
+            file.delete()
             return Result.success("")
         }
-        return transcribe(file, bookId, pageId).also { runCatching { file.delete() } }
+        return transcribe(file, bookId, pageId).also { file.delete() }
     }
 
-    /** Aufnahme verwerfen (z.B. abgebrochen). */
-    fun cancel() {
-        stopRecorder()?.let { runCatching { it.delete() } }
+    override fun cancel() {
+        stopRecorder()?.let { quietly { it.delete() } }
     }
 
     private fun stopRecorder(): File? {
         val rec = recorder ?: return null
         recorder = null
         val stopped = runCatching { rec.stop() }.isSuccess
-        runCatching { rec.release() }
+        quietly { rec.release() }
         val file = outputFile.also { outputFile = null }
         if (!stopped) {
             // Kein gültiges Segment (zu kurz/Fehler) → Datei verwerfen statt senden.
-            file?.let { runCatching { it.writeBytes(ByteArray(0)) } }
+            file?.let { quietly { it.writeBytes(ByteArray(0)) } }
         }
         return file
     }
@@ -108,7 +104,7 @@ class DictationController(
     private suspend fun transcribe(file: File, bookId: Long, pageId: Long?): Result<String> =
         withContext(Dispatchers.IO) {
             resultOf {
-                val baseUrl = settings.serverBaseUrlOnce() ?: error("Keine Server-URL")
+                val baseUrl = settings.requireServerBaseUrl()
                 val bytes = file.readBytes()
                 if (segmentTooLarge(bytes.size)) throw SttException(413, SttError.AUDIO_TOO_LARGE)
                 val body = bytes.toRequestBody(mime.toMediaType())

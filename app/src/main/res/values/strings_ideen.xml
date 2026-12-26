@@ -83,4 +83,6 @@
     <string name="ideen_shortcut_long">Idee festhalten</string>
     <string name="ideen_share_label">Als Idee</string>
     <string name="ideen_tile_label">Idee</string>
+    <string name="ideen_discard_title">Idee verwerfen?</string>
+    <string name="ideen_discard_confirm">Verwerfen</string>
 </resources>

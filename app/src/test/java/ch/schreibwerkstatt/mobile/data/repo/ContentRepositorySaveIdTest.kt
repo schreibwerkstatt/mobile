@@ -7,12 +7,13 @@ import ch.schreibwerkstatt.mobile.data.db.AppDatabase
 import ch.schreibwerkstatt.mobile.data.db.PageEntity
 import ch.schreibwerkstatt.mobile.data.db.PendingWriteEntity
 import ch.schreibwerkstatt.mobile.data.net.ContentApi
+import ch.schreibwerkstatt.mobile.data.net.ApiJson
 import ch.schreibwerkstatt.mobile.data.net.NetworkClient
 import ch.schreibwerkstatt.mobile.data.net.dto.PageDto
 import ch.schreibwerkstatt.mobile.data.net.dto.SavePageRequest
 import ch.schreibwerkstatt.mobile.data.prefs.SettingsStore
 import ch.schreibwerkstatt.mobile.data.prefs.TokenStore
-import com.jakewharton.retrofit2.converter.kotlinx.serialization.asConverterFactory
+import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
@@ -60,7 +61,7 @@ class ContentRepositorySaveIdTest {
         fake = ContractServer(pageId)
         server = MockWebServer().apply { dispatcher = fake; start() }
         val settings = SettingsStore(ctx).apply { setServerBaseUrl("http://test") }
-        repo = ContentRepository(db, MockServerNetworkClient(ctx, server), settings)
+        repo = ContentRepository(db, MockServerNetworkClient(ctx, server), settings, java.io.File(ctx.filesDir, "rescue"))
         db.pageDao().upsert(
             PageEntity(id = pageId, bookId = bookId, name = "S", html = "<p>old</p>", updatedAt = "t0")
         )
@@ -348,7 +349,7 @@ private class MockServerNetworkClient(context: Context, server: MockWebServer) :
                     .readTimeout(5, TimeUnit.SECONDS)
                     .build()
             )
-            .addConverterFactory(jsonParser.asConverterFactory("application/json".toMediaType()))
+            .addConverterFactory(ApiJson.asConverterFactory("application/json".toMediaType()))
             .build()
             .create(ContentApi::class.java)
     }

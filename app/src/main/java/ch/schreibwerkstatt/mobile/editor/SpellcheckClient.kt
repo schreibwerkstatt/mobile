@@ -35,7 +35,7 @@ class SpellcheckClient(
         withContext(Dispatchers.IO) {
             resultOf {
                 require(!textTooLarge(text.length)) { "lt_text_too_large" }
-                val baseUrl = settings.serverBaseUrlOnce() ?: error("Keine Server-URL")
+                val baseUrl = settings.requireServerBaseUrl()
                 val resp = net.languagetool(baseUrl).check(
                     LtCheckRequest(
                         text = text,
@@ -62,7 +62,7 @@ class SpellcheckClient(
     suspend fun addWord(word: String, lang: String?): Result<Boolean> =
         withContext(Dispatchers.IO) {
             resultOf {
-                val baseUrl = settings.serverBaseUrlOnce() ?: error("Keine Server-URL")
+                val baseUrl = settings.requireServerBaseUrl()
                 val normalized = lang?.trim()?.takeIf { it.isNotEmpty() && it != "auto" } ?: "*"
                 net.languagetool(baseUrl)
                     .addWord(DictionaryAddRequest(word = word, bookId = 0, lang = normalized))

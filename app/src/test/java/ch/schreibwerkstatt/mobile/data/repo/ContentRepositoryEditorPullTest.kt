@@ -44,7 +44,7 @@ class ContentRepositoryEditorPullTest {
             .allowMainThreadQueries().build()
         api = FakeContentApi()
         val settings = SettingsStore(ctx).apply { setServerBaseUrl("http://test") }
-        repo = ContentRepository(db, FakeNetworkClient(ctx, api), settings)
+        repo = ContentRepository(db, FakeNetworkClient(ctx, api), settings, java.io.File(ctx.filesDir, "rescue"))
         db.pageDao().upsert(
             PageEntity(id = pageId, bookId = bookId, name = "S", html = "<p>old</p>",
                 updatedAt = "t0", dirty = false, baseHtml = "<p>old</p>")

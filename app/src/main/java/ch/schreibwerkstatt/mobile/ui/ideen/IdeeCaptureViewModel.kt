@@ -1,12 +1,17 @@
 package ch.schreibwerkstatt.mobile.ui.ideen
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import ch.schreibwerkstatt.mobile.ServiceLocator
-import ch.schreibwerkstatt.mobile.audio.DictationController
+import ch.schreibwerkstatt.mobile.audio.DictationRecorder
+import ch.schreibwerkstatt.mobile.audio.DictationSession
+import ch.schreibwerkstatt.mobile.audio.DictationState
+import ch.schreibwerkstatt.mobile.audio.DictationTarget
 import ch.schreibwerkstatt.mobile.audio.SilenceDetector
 import ch.schreibwerkstatt.mobile.data.db.BookEntity
 import ch.schreibwerkstatt.mobile.data.prefs.SettingsStore
@@ -15,7 +20,6 @@ import ch.schreibwerkstatt.mobile.data.repo.CreateIdeaResult
 import ch.schreibwerkstatt.mobile.data.repo.IdeenRepository
 import ch.schreibwerkstatt.mobile.ui.components.UiError
 import ch.schreibwerkstatt.mobile.ui.components.toUiError
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -30,10 +34,6 @@ data class IdeeCaptureState(
     val bookId: Long? = null,
     val place: IdeePlace = IdeePlace.Book,
     val saving: Boolean = false,
-    val recording: Boolean = false,
-    val transcribing: Boolean = false,
-    /** Live-Pegel 0..1 während der Aufnahme. */
-    val level: Float = 0f,
     val result: CreateIdeaResult? = null,
     /** Einmalige Fehlermeldung (Diktat). */
     val message: UiError? = null,
@@ -48,7 +48,9 @@ class IdeeCaptureViewModel(
     private val content: ContentRepository,
     private val ideen: IdeenRepository,
     private val settings: SettingsStore,
-    private val dictation: DictationController,
+    recorder: DictationRecorder,
+    /** Eingaben überleben auch einen Prozess-Tod. */
+    private val handle: SavedStateHandle,
     preselectBookId: Long?,
     initialText: String,
     /** Ort vorbelegt (Einstieg aus dem Editor: der offene Abschnitt). */
@@ -58,15 +60,29 @@ class IdeeCaptureViewModel(
     val books: StateFlow<List<BookEntity>> = content.observeBooks()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    private val _state = MutableStateFlow(IdeeCaptureState(text = initialText, bookId = preselectBookId, place = initialPlace))
+    private val _state = MutableStateFlow(
+        IdeeCaptureState(
+            text = handle[KEY_TEXT] ?: initialText,
+            bookId = handle[KEY_BOOK] ?: preselectBookId,
+            place = savedPlace() ?: initialPlace,
+        )
+    )
     val state: StateFlow<IdeeCaptureState> = _state.asStateFlow()
 
-    private val silence = SilenceDetector(speechAmplitude = 2_500, maxSegmentMs = 60_000L, pollMs = 100L)
-    private var monitorJob: Job? = null
+    private val dictation = DictationSession(
+        recorder = recorder,
+        silence = SilenceDetector(speechAmplitude = 2_500, maxSegmentMs = 60_000L, pollMs = 100L),
+        scope = viewModelScope,
+        target = { _state.value.bookId?.let { DictationTarget(it, _state.value.place.pageId) } },
+        onText = { text -> setText(appendDictated(_state.value.text, text.trim())) },
+        onRecordFailed = ::showError,
+        onTranscribeFailed = ::showError,
+    )
+    val dictationState: StateFlow<DictationState> = dictation.state
 
     init {
         viewModelScope.launch { content.refreshBooks() } // still; offline genügt der Cache
-        if (preselectBookId == null) {
+        if (_state.value.bookId == null) {
             viewModelScope.launch {
                 val last = settings.lastIdeaBookId()
                 // Erste nicht-leere Buchliste abwarten (Kaltstart über Shortcut/Kachel).
@@ -79,24 +95,44 @@ class IdeeCaptureViewModel(
         }
     }
 
-    fun setText(text: String) = _state.update { it.copy(text = text) }
-
-    fun selectBook(bookId: Long) = _state.update {
-        // Ort gehört zum Buch — beim Wechsel zurück aufs ganze Buch.
-        if (it.bookId == bookId) it else it.copy(bookId = bookId, place = IdeePlace.Book)
+    fun setText(text: String) {
+        handle[KEY_TEXT] = text
+        _state.update { it.copy(text = text) }
     }
 
-    fun selectPlace(place: IdeePlace) = _state.update { it.copy(place = place) }
+    fun selectBook(bookId: Long) {
+        if (_state.value.bookId == bookId) return
+        handle[KEY_BOOK] = bookId
+        _state.update { it.copy(bookId = bookId) }
+        // Ort gehört zum Buch — beim Wechsel zurück aufs ganze Buch.
+        selectPlace(IdeePlace.Book)
+    }
+
+    fun selectPlace(place: IdeePlace) {
+        handle[KEY_PLACE_KIND] = when (place) {
+            IdeePlace.Book -> "book"
+            is IdeePlace.Chapter -> "chapter"
+            is IdeePlace.Page -> "page"
+        }
+        handle[KEY_PLACE_ID] = place.pageId ?: place.chapterId
+        handle[KEY_PLACE_NAME] = (place as? IdeePlace.Page)?.name ?: (place as? IdeePlace.Chapter)?.name
+        _state.update { it.copy(place = place) }
+    }
+
+    /** Zuletzt gewählter Ort; null = noch keiner gewählt. */
+    private fun savedPlace(): IdeePlace? {
+        val kind = handle.get<String>(KEY_PLACE_KIND) ?: return null
+        val id = handle.get<Long>(KEY_PLACE_ID) ?: return IdeePlace.Book
+        val name = handle.get<String>(KEY_PLACE_NAME).orEmpty()
+        return if (kind == "page") IdeePlace.Page(id, name) else IdeePlace.Chapter(id, name)
+    }
 
     fun save() {
         val s = _state.value
         val bookId = s.bookId ?: return
         if (s.saving || s.text.isBlank()) return
-        if (dictation.isRecording) {
-            monitorJob?.cancel()
-            dictation.cancel()
-        }
-        _state.update { it.copy(saving = true, recording = false) }
+        dictation.cancel()
+        _state.update { it.copy(saving = true) }
         viewModelScope.launch {
             val r = ideen.create(bookId, s.text, s.place.pageId, s.place.chapterId)
             if (r !is CreateIdeaResult.Invalid) settings.setLastIdeaBookId(bookId)
@@ -107,66 +143,19 @@ class IdeeCaptureViewModel(
     fun consumeResult() = _state.update { it.copy(result = null) }
     fun consumeMessage() = _state.update { it.copy(message = null) }
 
-    // ── Diktat ──────────────────────────────────────────────────────────────
+    private fun showError(e: Throwable) = _state.update { it.copy(message = e.toUiError()) }
 
-    fun toggleDictation() {
-        if (!dictation.isRecording) {
-            dictation.startRecording()
-                .onSuccess {
-                    _state.update { it.copy(recording = true, level = 0f) }
-                    monitorJob = viewModelScope.launch { monitorSilence() }
-                }
-                .onFailure { e -> _state.update { it.copy(message = e.toUiError()) } }
-        } else {
-            monitorJob?.cancel()
-            monitorJob = null
-            transcribe()
-        }
-    }
+    fun toggleDictation() = dictation.toggle()
 
-    /** Segment nach einer Sprechpause oder an der Maximaldauer selbst beenden. */
-    private suspend fun monitorSilence() {
-        val ended = silence.awaitSegmentEnd(
-            isRecording = { dictation.isRecording },
-            amplitude = dictation::currentAmplitude,
-            onLevel = { level -> _state.update { it.copy(level = level) } },
-        )
-        if (ended) {
-            monitorJob = null
-            transcribe()
-        }
-    }
-
-    private fun transcribe() {
-        if (!dictation.isRecording) return
-        val bookId = _state.value.bookId
-        if (bookId == null) {
-            dictation.cancel()
-            _state.update { it.copy(recording = false, level = 0f) }
-            return
-        }
-        _state.update { it.copy(recording = false, transcribing = true, level = 0f) }
-        viewModelScope.launch {
-            dictation.stopAndTranscribe(bookId, _state.value.place.pageId)
-                .onSuccess { text ->
-                    _state.update { st ->
-                        val add = text.trim()
-                        if (add.isEmpty()) st.copy(transcribing = false)
-                        else st.copy(transcribing = false, text = appendDictated(st.text, add))
-                    }
-                }
-                .onFailure { e ->
-                    _state.update { it.copy(transcribing = false, message = e.toUiError()) }
-                }
-        }
-    }
-
-    override fun onCleared() {
-        monitorJob?.cancel()
-        if (dictation.isRecording) dictation.cancel()
-    }
+    override fun onCleared() = dictation.cancel()
 
     companion object {
+        private const val KEY_TEXT = "idee_text"
+        private const val KEY_BOOK = "idee_book"
+        private const val KEY_PLACE_KIND = "idee_place_kind"
+        private const val KEY_PLACE_ID = "idee_place_id"
+        private const val KEY_PLACE_NAME = "idee_place_name"
+
         /** Diktat an den bestehenden Text anhängen, durch ein Leerzeichen getrennt. */
         internal fun appendDictated(current: String, add: String): String = when {
             current.isBlank() -> add
@@ -187,6 +176,7 @@ class IdeeCaptureViewModel(
                         locator.ideenRepository,
                         locator.settings,
                         locator.dictationController(),
+                        createSavedStateHandle(),
                         preselectBookId,
                         initialText,
                         initialPlace,

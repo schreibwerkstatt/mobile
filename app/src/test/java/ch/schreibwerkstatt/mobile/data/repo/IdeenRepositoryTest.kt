@@ -1,16 +1,22 @@
 package ch.schreibwerkstatt.mobile.data.repo
 
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.Dispatchers
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import ch.schreibwerkstatt.mobile.data.db.AppDatabase
 import ch.schreibwerkstatt.mobile.data.db.PendingIdeaEntity
 import ch.schreibwerkstatt.mobile.data.net.IdeenApi
+import ch.schreibwerkstatt.mobile.data.net.ApiJson
 import ch.schreibwerkstatt.mobile.data.net.NetworkClient
 import ch.schreibwerkstatt.mobile.data.net.dto.IdeeDto
 import ch.schreibwerkstatt.mobile.data.prefs.SettingsStore
 import ch.schreibwerkstatt.mobile.data.prefs.TokenStore
-import com.jakewharton.retrofit2.converter.kotlinx.serialization.asConverterFactory
+import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -291,6 +297,40 @@ class IdeenRepositoryTest {
         assertNull(moved.chapter_id)
         assertNull(moved.chapter_name)
     }
+
+    // ── Fehlerfälle der Queue ───────────────────────────────────────────────
+
+    private suspend fun savedIdea(text: String) = (repo.create(bookId, text) as CreateIdeaResult.Saved).idee
+
+    @Test fun `bare 404 keeps the change visible instead of dropping it`() = runTest {
+        val idee = savedIdea("Alt")
+        fake.statusNext = 404
+        fake.errorCodeNext = "" // Proxy/falsche Adresse: kein IDEE_NOT_FOUND
+        val r = repo.update(bookId, idee.id, content = "Neu", status = null)
+
+        assertTrue("erwartet Stuck, war $r", r is ChangeResult.Stuck)
+        assertEquals(PendingIdeaEntity.STATUS_STUCK, db.pendingIdeaChangeDao().forIdee(idee.id)!!.status)
+    }
+
+    @Test fun `an idea the server chokes on does not block the others`() = runTest {
+        fake.failNext = SocketPolicy.DISCONNECT_AT_START
+        repo.create(bookId, "Eins")
+        fake.failNext = SocketPolicy.DISCONNECT_AT_START
+        repo.create(bookId, "Zwei")
+
+        fake.statusNext = 500
+        assertEquals(FlushOutcome.RetryLater(1), repo.flushPending())
+        assertEquals("Eins", queue().single().content)
+    }
+
+    @Test fun `a slow board request does not hold up capturing`() = runBlocking {
+        fake.boardDelayMs = 1_500
+        val refresh = async(Dispatchers.IO) { repo.refresh(bookId) }
+        delay(300)
+        withTimeout(1_000) { assertTrue(repo.create(bookId, "Schnell") is CreateIdeaResult.Saved) }
+        fake.boardDelayMs = 0
+        assertEquals(listOf("Schnell"), refresh.await().getOrThrow().ideen.map { it.content })
+    }
 }
 
 /**
@@ -310,6 +350,7 @@ private class FakeIdeenServer : Dispatcher() {
     var statusNext: Int? = null
     var errorCodeNext: String? = null
     var rejectAnchors = false
+    @Volatile var boardDelayMs = 0L
 
     override fun dispatch(request: RecordedRequest): MockResponse {
         val path = request.path.orEmpty()
@@ -352,7 +393,7 @@ private class FakeIdeenServer : Dispatcher() {
             request.method == "GET" && path.startsWith("/ideen/board") -> ok(
                 """{"statuses":["offen","in_arbeit","erledigt","verworfen"],"stages":["offen","in_arbeit","erledigt","verworfen"],"ideen":[""" +
                     created.keys.sortedDescending().joinToString(",") { row(it, created.getValue(it)) } + """]}"""
-            )
+            ).setHeadersDelay(boardDelayMs, TimeUnit.MILLISECONDS)
             request.method == "DELETE" && path.startsWith("/ideen/") -> {
                 val id = path.removePrefix("/ideen/").toLong()
                 if (created.remove(id) == null) MockResponse().setResponseCode(404).setBody("""{"error_code":"IDEE_NOT_FOUND"}""")
@@ -388,7 +429,7 @@ private class IdeenNetworkClient(context: Context, server: MockWebServer) :
                     .readTimeout(5, TimeUnit.SECONDS)
                     .build()
             )
-            .addConverterFactory(jsonParser.asConverterFactory("application/json".toMediaType()))
+            .addConverterFactory(ApiJson.asConverterFactory("application/json".toMediaType()))
             .build()
             .create(IdeenApi::class.java)
     }
